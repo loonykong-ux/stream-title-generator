@@ -16,7 +16,7 @@ use egui::{
 use crate::config::{MODEL_PRESETS, SocialLinks};
 use crate::models::{
     AppState, CONTENT_TYPES, ErrorView, GAME_PRESETS, OutputLanguage, Platform, PlatformContent,
-    Status, UiAction,
+    Status, UiAction, YOUTUBE_TAGS_LIMIT, youtube_tags_length,
 };
 use crate::theme::{self, colors, sizes};
 
@@ -518,7 +518,15 @@ fn description_card(
 fn tags_card(ui: &mut Ui, pc: &PlatformContent, copied: &Copied, actions: &mut Vec<UiAction>) {
     theme::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        card_header(ui, "Теги и хэштеги", &format!("{} шт.", pc.tags.items.len()), |_| {});
+        let mut subtitle = format!("{} шт.", pc.tags.items.len());
+        if Platform::from_label(&pc.platform) == Some(Platform::YouTube) {
+            subtitle.push_str(&format!(
+                " · {} / {} символов в поле «Теги» YouTube",
+                youtube_tags_length(&pc.tags.items),
+                YOUTUBE_TAGS_LIMIT
+            ));
+        }
+        card_header(ui, "Теги и хэштеги", &subtitle, |_| {});
         ui.horizontal_wrapped(|ui| {
             for tag in &pc.tags.items {
                 ui.add(theme::small_chip(tag).sense(egui::Sense::hover()));
@@ -743,7 +751,7 @@ fn settings_modal(ctx: &egui::Context, state: &mut AppState, actions: &mut Vec<U
                     // --- Ссылки ---
                     ui.label(theme::section_title("Постоянные ссылки"));
                     ui.label(theme::faint(
-                        "Подставляются в описания. Пустые поля заменяются плейсхолдерами.",
+                        "Подставляются в описания. Соцсети с пустыми полями в описание не попадают.",
                     ));
                     links_grid(ui, &mut draft.links);
 

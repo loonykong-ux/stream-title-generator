@@ -9,7 +9,10 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::models::{GenerationRequest, GenerationResult, Platform, PlatformContent, TagsBlock};
+use crate::models::{
+    GenerationRequest, GenerationResult, MAX_HASHTAGS, Platform, PlatformContent, TagsBlock,
+    youtube_tags_length,
+};
 
 const API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -311,22 +314,25 @@ fn build_prompt(req: &GenerationRequest) -> String {
          The thumbnail_prompt must always be in English.\n"
     ));
 
-    p.push_str("\nLinks to put into descriptions (use exactly these URLs):\n");
     if req.links.is_empty() {
-        p.push_str("- none provided\n");
+        p.push_str(
+            "\nLinks: none. Do not add a links or socials block to descriptions at all.\n",
+        );
     } else {
+        p.push_str("\nLinks to put into descriptions (use exactly these URLs and only these):\n");
         for (name, url) in &req.links {
             p.push_str(&format!("- {name}: {url}\n"));
         }
     }
-    let (link_ph, schedule_ph) = if russian {
-        ("[ССЫЛКА: <название соцсети>]", "[РАСПИСАНИЕ СТРИМОВ]")
+    p.push_str(
+        "Never invent links and never mention socials that are not listed above \
+         (no placeholders like [LINK] for missing socials).\n",
+    );
+    let schedule_ph = if russian {
+        "[РАСПИСАНИЕ СТРИМОВ]"
     } else {
-        ("[LINK: <social network>]", "[STREAM SCHEDULE]")
+        "[STREAM SCHEDULE]"
     };
-    p.push_str(&format!(
-        "For important socials that are not provided, use a placeholder like {link_ph}.\n"
-    ));
     if req.schedule.trim().is_empty() {
         p.push_str(&format!(
             "Stream schedule: not provided — insert the placeholder {schedule_ph}.\n"
@@ -349,8 +355,8 @@ fn build_prompt(req: &GenerationRequest) -> String {
         "\nFor every platform return:\n\
          - titles: exactly 5 different title options (different angles: result/goal, emotion, curiosity, challenge, community).\n\
          - description: ready to paste, with line breaks.\n\
-         - tags.items: tags without '#'; tags.comma_line: the same tags joined with \", \"; \
-           tags.hashtag_line: the same tags as hashtags without spaces inside a tag, separated by single spaces.\n\
+         - tags.items: tags without '#', most important first; tags.comma_line: the same tags joined with \", \"; \
+           tags.hashtag_line: the 10-15 most important tags as hashtags without spaces inside a tag, separated by single spaces.\n\
          - thumbnail_prompt: one detailed English prompt for Midjourney / Flux / Imagen: subject, action, \
            composition, lighting, color palette, mood, camera angle, style. Bold readable composition with empty space \
            for a title, but do NOT render any text, letters or logos in the image. End with the aspect ratio.\n",
@@ -518,9 +524,9 @@ fn normalize_result(result: &mut GenerationResult, requested: &[Platform]) {
             .map(|t| t.trim().trim_matches('"').trim().to_string())
             .filter(|t| !t.is_empty())
             .collect();
-        item.description = item.description.trim().to_string();
+        item.description = clean_description(&item.description);
         item.thumbnail_prompt = item.thumbnail_prompt.trim().to_string();
-        normalize_tags(&mut item.tags);
+        normalize_tags(&mut item.tags, Platform::from_label(&item.platform));
     }
     result
         .platforms
@@ -534,30 +540,70 @@ fn normalize_result(result: &mut GenerationResult, requested: &[Platform]) {
     result.platforms.sort_by_key(order);
 }
 
-fn normalize_tags(tags: &mut TagsBlock) {
+/// Убирает из описания строки с плейсхолдерами ссылок (`[ССЫЛКА: …]`, `[LINK: …]`)
+/// — соцсети без заполненной ссылки в описание не попадают — и лишние пустые строки.
+fn clean_description(text: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        let upper = line.to_uppercase();
+        if upper.contains("[ССЫЛКА") || upper.contains("[LINK") {
+            continue;
+        }
+        let blank = line.trim().is_empty();
+        if blank && out.last().is_none_or(|l| l.trim().is_empty()) {
+            continue;
+        }
+        out.push(line.trim_end());
+    }
+    while out.last().is_some_and(|l| l.trim().is_empty()) {
+        out.pop();
+    }
+    out.join("\n")
+}
+
+fn normalize_tags(tags: &mut TagsBlock, platform: Option<Platform>) {
     let mut seen = Vec::<String>::new();
     let mut items = Vec::new();
     for raw in &tags.items {
-        let tag = raw.trim().trim_start_matches('#').trim().to_string();
+        let mut tag = raw.trim().trim_start_matches('#').trim().to_string();
+        if platform == Some(Platform::Twitch) {
+            // Twitch: только буквы и цифры, без пробелов, до 25 символов.
+            tag = to_hashtag(&tag);
+            if tag.chars().count() > 25 {
+                continue;
+            }
+        }
         let key = tag.to_lowercase();
         if !tag.is_empty() && !seen.contains(&key) {
             seen.push(key);
             items.push(tag);
         }
     }
+    if let Some(max) = platform.and_then(Platform::max_tags) {
+        items.truncate(max);
+    }
+    // YouTube: срезаем наименее важные теги с конца, пока не влезем в бюджет символов.
+    if let Some(budget) = platform.and_then(Platform::tags_char_budget) {
+        while items.len() > 1 && youtube_tags_length(&items) > budget {
+            items.pop();
+        }
+    }
     tags.items = items;
     // Строку через запятую всегда собираем сами — она гарантированно совпадает со списком.
     tags.comma_line = tags.items.join(", ");
-    if tags.hashtag_line.trim().is_empty() {
-        tags.hashtag_line = tags
-            .items
-            .iter()
-            .map(|t| format!("#{}", to_hashtag(t)))
-            .collect::<Vec<_>>()
-            .join(" ");
-    } else {
-        tags.hashtag_line = tags.hashtag_line.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    let mut hashtags: Vec<String> = tags
+        .hashtag_line
+        .split_whitespace()
+        .map(|h| format!("#{}", h.trim_start_matches('#')))
+        .filter(|h| h.len() > 1)
+        .collect();
+    if hashtags.is_empty() {
+        hashtags = tags.items.iter().map(|t| format!("#{}", to_hashtag(t))).collect();
     }
+    hashtags.dedup_by(|a, b| a.to_lowercase() == b.to_lowercase());
+    hashtags.truncate(MAX_HASHTAGS);
+    tags.hashtag_line = hashtags.join(" ");
 }
 
 /// «apex legends ranked» → «ApexLegendsRanked».
@@ -684,10 +730,41 @@ mod tests {
             items: vec!["apex legends".into(), "#ranked".into(), "Ranked".into(), "".into()],
             ..Default::default()
         };
-        normalize_tags(&mut tags);
+        normalize_tags(&mut tags, None);
         assert_eq!(tags.items, vec!["apex legends", "ranked"]);
         assert_eq!(tags.comma_line, "apex legends, ranked");
         assert_eq!(tags.hashtag_line, "#ApexLegends #Ranked");
+    }
+
+    #[test]
+    fn youtube_tags_are_trimmed_close_to_limit() {
+        use crate::models::YOUTUBE_TAGS_TARGET;
+        let items: Vec<String> = (0..60).map(|i| format!("fortnite тег номер {i}")).collect();
+        let mut tags = TagsBlock { items, ..Default::default() };
+        normalize_tags(&mut tags, Some(Platform::YouTube));
+        let len = youtube_tags_length(&tags.items);
+        assert!(len <= YOUTUBE_TAGS_TARGET, "len = {len}");
+        assert!(len > YOUTUBE_TAGS_TARGET - 30, "too short: {len}");
+        assert_eq!(tags.items[0], "fortnite тег номер 0", "most important tags stay");
+        assert!(tags.hashtag_line.split(' ').count() <= MAX_HASHTAGS);
+    }
+
+    #[test]
+    fn twitch_tags_follow_platform_rules() {
+        let items: Vec<String> = (0..14).map(|i| format!("apex ranked {i}")).collect();
+        let mut tags = TagsBlock { items, ..Default::default() };
+        normalize_tags(&mut tags, Some(Platform::Twitch));
+        assert_eq!(tags.items.len(), 10);
+        assert_eq!(tags.items[0], "ApexRanked0");
+    }
+
+    #[test]
+    fn missing_link_placeholders_are_removed() {
+        let text = "Хук\n\nInstagram: https://instagram.com/x\nTelegram: [ССЫЛКА: Telegram]\nDiscord: [ссылка: Discord]\n\n\n[РАСПИСАНИЕ СТРИМОВ]\n\n#Fortnite\n";
+        assert_eq!(
+            clean_description(text),
+            "Хук\n\nInstagram: https://instagram.com/x\n\n[РАСПИСАНИЕ СТРИМОВ]\n\n#Fortnite"
+        );
     }
 
     #[test]

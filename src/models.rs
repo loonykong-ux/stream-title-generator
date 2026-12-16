@@ -55,14 +55,32 @@ impl Platform {
         }
     }
 
+    /// Сколько тегов принимает площадка (Twitch — не больше 10).
+    pub fn max_tags(self) -> Option<usize> {
+        match self {
+            Platform::Twitch => Some(10),
+            _ => None,
+        }
+    }
+
+    /// До скольких символов добивать поле тегов (YouTube: близко к лимиту 500, но не впритык).
+    pub fn tags_char_budget(self) -> Option<usize> {
+        match self {
+            Platform::YouTube => Some(YOUTUBE_TAGS_TARGET),
+            _ => None,
+        }
+    }
+
     /// Правила платформы, которые уходят в промт Gemini.
     pub fn prompt_rules(self) -> &'static str {
         match self {
             Platform::YouTube => {
                 "YouTube live stream / VOD. Titles: max 100 characters, ideally 45-70, the strongest hook in the first 40 characters. \
                  Description: first 2 lines are a hook (they show before 'Show more'), then what happens on the stream, \
-                 then links block, schedule, a short call to subscribe, and 3 hashtags at the very end. \
-                 Tags: 12-18 search tags (game name, mode, rank, language, 'stream'), total under 450 characters."
+                 then the links block (only if links are given), schedule, a short call to subscribe, and 3 hashtags at the very end. \
+                 Tags: 35-45 search tags ordered from most to least important (game name and its spellings, mode, rank, season, \
+                 language, 'стрим', long-tail search phrases). Aim for about 550 characters in total: the app trims the least \
+                 important tags at the end to fit YouTube's 500-character limit."
             }
             Platform::Twitch => {
                 "Twitch live stream. Titles: max 140 characters, energetic, can include one short [TAG] like [RU] or [!drops]. \
@@ -81,6 +99,23 @@ impl Platform {
             }
         }
     }
+}
+
+/// Лимит поля «Теги» на YouTube.
+pub const YOUTUBE_TAGS_LIMIT: usize = 500;
+/// Сколько символов набирать: близко к лимиту, с небольшим запасом.
+pub const YOUTUBE_TAGS_TARGET: usize = 480;
+/// Сколько хэштегов оставлять в готовой строке с `#`.
+pub const MAX_HASHTAGS: usize = 15;
+
+/// Длина тегов так, как её считает YouTube Studio: теги через запятую,
+/// а тег с пробелом YouTube берёт в кавычки (+2 символа).
+pub fn youtube_tags_length(items: &[String]) -> usize {
+    let tags: usize = items
+        .iter()
+        .map(|t| t.chars().count() + if t.contains(' ') { 2 } else { 0 })
+        .sum();
+    tags + items.len().saturating_sub(1)
 }
 
 /// Быстрые пресеты популярных игр (показываются, пока история пустая).
