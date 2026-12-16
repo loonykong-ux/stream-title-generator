@@ -121,7 +121,7 @@ impl StreamApp {
             language: cfg.language,
             channel_name: cfg.channel_name.clone(),
             links: cfg.links.filled(),
-            schedule: cfg.schedule.clone(),
+            schedule: cfg.include_schedule.then(|| cfg.schedule.clone()),
         };
         let api_key = cfg.api_key.clone();
         let model = cfg.model.clone();

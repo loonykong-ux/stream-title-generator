@@ -28,6 +28,17 @@ pub const MODEL_PRESETS: &[&str] = &[
     "gemini-3.5-flash-lite",
 ];
 
+/// Ключ, название и подсказка для каждой соцсети (порядок — как в настройках).
+pub const LINK_FIELDS: [(&str, &str, &str); 7] = [
+    ("youtube", "YouTube", "https://youtube.com/@канал"),
+    ("twitch", "Twitch", "https://twitch.tv/ник"),
+    ("tiktok", "TikTok", "https://tiktok.com/@ник"),
+    ("instagram", "Instagram", "https://instagram.com/ник"),
+    ("telegram", "Telegram", "https://t.me/канал"),
+    ("discord", "Discord", "https://discord.gg/код"),
+    ("donate", "Донаты", "Boosty / DonationAlerts / …"),
+];
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SocialLinks {
@@ -38,28 +49,59 @@ pub struct SocialLinks {
     pub telegram: String,
     pub discord: String,
     pub donate: String,
+    /// Ключи соцсетей, у которых снята галочка «добавлять в описание».
+    pub hidden: Vec<String>,
 }
 
 impl SocialLinks {
-    /// Пары (название, ссылка) — и заполненные, и пустые.
-    pub fn labeled(&self) -> Vec<(&'static str, &str)> {
-        vec![
-            ("YouTube", self.youtube.as_str()),
-            ("Twitch", self.twitch.as_str()),
-            ("TikTok", self.tiktok.as_str()),
-            ("Instagram", self.instagram.as_str()),
-            ("Telegram", self.telegram.as_str()),
-            ("Discord", self.discord.as_str()),
-            ("Донаты / поддержка", self.donate.as_str()),
-        ]
+    pub fn url(&self, key: &str) -> &str {
+        match key {
+            "youtube" => &self.youtube,
+            "twitch" => &self.twitch,
+            "tiktok" => &self.tiktok,
+            "instagram" => &self.instagram,
+            "telegram" => &self.telegram,
+            "discord" => &self.discord,
+            "donate" => &self.donate,
+            _ => "",
+        }
     }
 
-    /// Только заполненные ссылки — уходят в промт.
+    pub fn url_mut(&mut self, key: &str) -> Option<&mut String> {
+        match key {
+            "youtube" => Some(&mut self.youtube),
+            "twitch" => Some(&mut self.twitch),
+            "tiktok" => Some(&mut self.tiktok),
+            "instagram" => Some(&mut self.instagram),
+            "telegram" => Some(&mut self.telegram),
+            "discord" => Some(&mut self.discord),
+            "donate" => Some(&mut self.donate),
+            _ => None,
+        }
+    }
+
+    pub fn is_filled(&self, key: &str) -> bool {
+        !self.url(key).trim().is_empty()
+    }
+
+    /// Стоит ли галочка «добавлять в описание».
+    pub fn is_enabled(&self, key: &str) -> bool {
+        !self.hidden.iter().any(|k| k == key)
+    }
+
+    pub fn set_enabled(&mut self, key: &str, enabled: bool) {
+        self.hidden.retain(|k| k != key);
+        if !enabled {
+            self.hidden.push(key.to_string());
+        }
+    }
+
+    /// Ссылки, которые пойдут в описание: заполненные и с галочкой.
     pub fn filled(&self) -> Vec<(String, String)> {
-        self.labeled()
-            .into_iter()
-            .filter(|(_, url)| !url.trim().is_empty())
-            .map(|(name, url)| (name.to_string(), url.trim().to_string()))
+        LINK_FIELDS
+            .iter()
+            .filter(|(key, _, _)| self.is_filled(key) && self.is_enabled(key))
+            .map(|(key, name, _)| (name.to_string(), self.url(key).trim().to_string()))
             .collect()
     }
 }
@@ -73,6 +115,8 @@ pub struct AppConfig {
     pub channel_name: String,
     pub links: SocialLinks,
     pub schedule: String,
+    /// Галочка «добавлять расписание в описание».
+    pub include_schedule: bool,
     pub recent_games: Vec<String>,
     /// «Мои игры» — список, который пользователь сам пополняет и редактирует.
     pub saved_games: Vec<String>,
@@ -89,6 +133,7 @@ impl Default for AppConfig {
             channel_name: String::new(),
             links: SocialLinks::default(),
             schedule: String::new(),
+            include_schedule: true,
             recent_games: Vec::new(),
             saved_games: GAME_PRESETS.iter().map(|g| g.to_string()).collect(),
             selected_platforms: vec![Platform::YouTube],
@@ -226,6 +271,25 @@ mod tests {
     fn old_config_gets_default_saved_games() {
         let old: AppConfig = serde_json::from_str(r#"{"recent_games":["Fortnite"]}"#).unwrap();
         assert_eq!(old.saved_games, AppConfig::default_saved_games());
+    }
+
+    #[test]
+    fn link_checkboxes_control_description_links() {
+        let mut links = SocialLinks {
+            instagram: "https://instagram.com/x".into(),
+            telegram: "https://t.me/x".into(),
+            ..Default::default()
+        };
+        assert_eq!(links.filled().len(), 2);
+        links.set_enabled("telegram", false);
+        assert_eq!(
+            links.filled(),
+            vec![("Instagram".to_string(), "https://instagram.com/x".to_string())]
+        );
+        links.set_enabled("telegram", true);
+        assert_eq!(links.filled().len(), 2);
+        // Пустое поле не попадает в описание даже с галочкой.
+        assert!(links.is_enabled("discord") && !links.is_filled("discord"));
     }
 
     #[test]

@@ -217,7 +217,7 @@ impl GeminiClient {
         let mut result: GenerationResult = serde_json::from_str(strip_code_fence(&json_text))
             .map_err(|e| GeminiError::BadResponse(format!("Модель вернула некорректный JSON: {e}")))?;
 
-        normalize_result(&mut result, &request.input.platforms);
+        normalize_result(&mut result, &request.input.platforms, request.schedule.is_some());
         if result.platforms.is_empty() {
             return Err(GeminiError::BadResponse("Модель вернула пустой результат.".into()));
         }
@@ -333,12 +333,12 @@ fn build_prompt(req: &GenerationRequest) -> String {
     } else {
         "[STREAM SCHEDULE]"
     };
-    if req.schedule.trim().is_empty() {
-        p.push_str(&format!(
+    match req.schedule.as_deref().map(str::trim) {
+        None => p.push_str("Stream schedule: do not mention any schedule in descriptions.\n"),
+        Some("") => p.push_str(&format!(
             "Stream schedule: not provided — insert the placeholder {schedule_ph}.\n"
-        ));
-    } else {
-        p.push_str(&format!("Stream schedule: {}\n", req.schedule.trim()));
+        )),
+        Some(text) => p.push_str(&format!("Stream schedule: {text}\n")),
     }
 
     p.push_str("\nPlatforms (return exactly one object per platform, in this order):\n");
@@ -515,7 +515,7 @@ fn strip_code_fence(text: &str) -> &str {
 }
 
 /// Чистит результат: убирает пустые строки, достраивает строки тегов, упорядочивает платформы.
-fn normalize_result(result: &mut GenerationResult, requested: &[Platform]) {
+fn normalize_result(result: &mut GenerationResult, requested: &[Platform], keep_schedule: bool) {
     for item in &mut result.platforms {
         item.platform = item.platform.trim().to_string();
         item.titles = item
@@ -524,7 +524,7 @@ fn normalize_result(result: &mut GenerationResult, requested: &[Platform]) {
             .map(|t| t.trim().trim_matches('"').trim().to_string())
             .filter(|t| !t.is_empty())
             .collect();
-        item.description = clean_description(&item.description);
+        item.description = clean_description(&item.description, keep_schedule);
         item.thumbnail_prompt = item.thumbnail_prompt.trim().to_string();
         normalize_tags(&mut item.tags, Platform::from_label(&item.platform));
     }
@@ -542,11 +542,15 @@ fn normalize_result(result: &mut GenerationResult, requested: &[Platform]) {
 
 /// Убирает из описания строки с плейсхолдерами ссылок (`[ССЫЛКА: …]`, `[LINK: …]`)
 /// — соцсети без заполненной ссылки в описание не попадают — и лишние пустые строки.
-fn clean_description(text: &str) -> String {
+/// Если расписание выключено галочкой, убирает и плейсхолдер расписания.
+fn clean_description(text: &str, keep_schedule: bool) -> String {
     let mut out: Vec<&str> = Vec::new();
     for line in text.lines() {
         let upper = line.to_uppercase();
         if upper.contains("[ССЫЛКА") || upper.contains("[LINK") {
+            continue;
+        }
+        if !keep_schedule && (upper.contains("[РАСПИСАНИЕ") || upper.contains("[STREAM SCHEDULE")) {
             continue;
         }
         let blank = line.trim().is_empty();
@@ -762,8 +766,12 @@ mod tests {
     fn missing_link_placeholders_are_removed() {
         let text = "Хук\n\nInstagram: https://instagram.com/x\nTelegram: [ССЫЛКА: Telegram]\nDiscord: [ссылка: Discord]\n\n\n[РАСПИСАНИЕ СТРИМОВ]\n\n#Fortnite\n";
         assert_eq!(
-            clean_description(text),
+            clean_description(text, true),
             "Хук\n\nInstagram: https://instagram.com/x\n\n[РАСПИСАНИЕ СТРИМОВ]\n\n#Fortnite"
+        );
+        assert_eq!(
+            clean_description(text, false),
+            "Хук\n\nInstagram: https://instagram.com/x\n\n#Fortnite"
         );
     }
 
@@ -773,7 +781,7 @@ mod tests {
         let parsed: GenerateResponse = serde_json::from_str(body).unwrap();
         let text = extract_text(&parsed).unwrap();
         let mut result: GenerationResult = serde_json::from_str(&text).unwrap();
-        normalize_result(&mut result, &[Platform::YouTube, Platform::Twitch]);
+        normalize_result(&mut result, &[Platform::YouTube, Platform::Twitch], true);
         assert_eq!(result.platforms[0].platform, "YouTube");
         assert_eq!(result.platforms[1].titles, vec!["A", "B"]);
         assert_eq!(result.platforms[1].tags.hashtag_line, "#X");
@@ -821,11 +829,13 @@ mod tests {
             language: OutputLanguage::Russian,
             channel_name: String::new(),
             links: vec![],
-            schedule: String::new(),
+            schedule: Some(String::new()),
         };
         let prompt = build_prompt(&req);
         assert!(prompt.contains("Apex Legends") && prompt.contains("TikTok"));
         assert!(prompt.contains("[РАСПИСАНИЕ СТРИМОВ]"));
+        let no_schedule = GenerationRequest { schedule: None, ..req.clone() };
+        assert!(!build_prompt(&no_schedule).contains("[РАСПИСАНИЕ СТРИМОВ]"));
         let schema = response_schema(&req.input.platforms);
         assert_eq!(schema["properties"]["platforms"]["maxItems"], 2);
     }

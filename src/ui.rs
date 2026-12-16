@@ -13,7 +13,7 @@ use egui::{
     Align, ComboBox, Key, Layout, Modifiers, RichText, ScrollArea, Sides, TextEdit, Ui, Vec2,
 };
 
-use crate::config::{AppConfig, MODEL_PRESETS, SocialLinks};
+use crate::config::{AppConfig, LINK_FIELDS, MODEL_PRESETS, SocialLinks};
 use crate::models::{
     AppState, CONTENT_TYPES, ErrorView, OutputLanguage, Platform, PlatformContent,
     Status, UiAction, YOUTUBE_TAGS_LIMIT, youtube_tags_length,
@@ -135,6 +135,8 @@ fn input_panel(ui: &mut Ui, state: &mut AppState, actions: &mut Vec<UiAction>) {
             content_type_section(ui, state);
             ui.add_space(sizes::SECTION_GAP);
             details_section(ui, state);
+            ui.add_space(sizes::SECTION_GAP);
+            description_extras_section(ui, state, actions);
             ui.add_space(sizes::SECTION_GAP);
             language_section(ui, state, actions);
             ui.add_space(sizes::SECTION_GAP + 4.0);
@@ -371,6 +373,56 @@ fn details_section(ui: &mut Ui, state: &mut AppState) {
             .desired_rows(sizes::DETAILS_ROWS)
             .desired_width(f32::INFINITY),
     );
+}
+
+/// Быстрые галочки: какие ссылки и расписание поставить в описание этого стрима.
+fn description_extras_section(ui: &mut Ui, state: &mut AppState, actions: &mut Vec<UiAction>) {
+    ui.horizontal(|ui| {
+        ui.label(theme::section_title("В описание"));
+        ui.label(theme::faint("нажмите, чтобы добавить или убрать"));
+    });
+    let filled: Vec<(&str, &str)> = LINK_FIELDS
+        .iter()
+        .filter(|(key, _, _)| state.config.links.is_filled(key))
+        .map(|(key, label, _)| (*key, *label))
+        .collect();
+
+    ui.horizontal_wrapped(|ui| {
+        for (key, label) in &filled {
+            let on = state.config.links.is_enabled(key);
+            let text = if on { format!("✔ {label}") } else { label.to_string() };
+            if ui
+                .add(theme::small_toggle(&text, on))
+                .on_hover_text(state.config.links.url(key))
+                .clicked()
+            {
+                state.config.links.set_enabled(key, !on);
+                actions.push(UiAction::PersistConfig);
+            }
+        }
+        let on = state.config.include_schedule;
+        let text = if on { "✔ Расписание" } else { "Расписание" };
+        if ui
+            .add(theme::small_toggle(text, on))
+            .on_hover_text(if state.config.schedule.trim().is_empty() {
+                "Расписание не заполнено — будет плейсхолдер"
+            } else {
+                state.config.schedule.as_str()
+            })
+            .clicked()
+        {
+            state.config.include_schedule = !on;
+            actions.push(UiAction::PersistConfig);
+        }
+    });
+    if filled.is_empty() {
+        ui.horizontal(|ui| {
+            ui.label(theme::faint("Ссылки на соцсети добавляются в настройках."));
+            if ui.add(theme::text_button("⚙ Открыть")).clicked() {
+                actions.push(UiAction::OpenSettings);
+            }
+        });
+    }
 }
 
 fn language_section(ui: &mut Ui, state: &mut AppState, actions: &mut Vec<UiAction>) {
@@ -887,7 +939,7 @@ fn settings_modal(ctx: &egui::Context, state: &mut AppState, actions: &mut Vec<U
                     // --- Ссылки ---
                     ui.label(theme::section_title("Постоянные ссылки"));
                     ui.label(theme::faint(
-                        "Подставляются в описания. Соцсети с пустыми полями в описание не попадают.",
+                        "Галочка — ссылка попадёт в описание. Пустые поля в описание не попадают.",
                     ));
                     links_grid(ui, &mut draft.links);
 
@@ -899,6 +951,12 @@ fn settings_modal(ctx: &egui::Context, state: &mut AppState, actions: &mut Vec<U
                             .desired_rows(2)
                             .desired_width(f32::INFINITY),
                     );
+                    ui.checkbox(&mut draft.include_schedule, "Добавлять расписание в описание");
+                    if draft.include_schedule && draft.schedule.trim().is_empty() {
+                        ui.label(theme::faint(
+                            "Поле пустое — в описании будет плейсхолдер [РАСПИСАНИЕ СТРИМОВ].",
+                        ));
+                    }
 
                     ui.add_space(sizes::SECTION_GAP);
                     ui.label(theme::faint(format!("Файл настроек: {config_path}")));
@@ -929,25 +987,27 @@ fn settings_modal(ctx: &egui::Context, state: &mut AppState, actions: &mut Vec<U
 
 fn links_grid(ui: &mut Ui, links: &mut SocialLinks) {
     egui::Grid::new("links_grid")
-        .num_columns(2)
-        .spacing([12.0, 8.0])
+        .num_columns(3)
+        .spacing([10.0, 8.0])
         .show(ui, |ui| {
-            let rows: [(&str, &mut String, &str); 7] = [
-                ("YouTube", &mut links.youtube, "https://youtube.com/@канал"),
-                ("Twitch", &mut links.twitch, "https://twitch.tv/ник"),
-                ("TikTok", &mut links.tiktok, "https://tiktok.com/@ник"),
-                ("Instagram", &mut links.instagram, "https://instagram.com/ник"),
-                ("Telegram", &mut links.telegram, "https://t.me/канал"),
-                ("Discord", &mut links.discord, "https://discord.gg/код"),
-                ("Донаты", &mut links.donate, "Boosty / DonationAlerts / …"),
-            ];
-            for (label, value, hint) in rows {
+            for (key, label, hint) in LINK_FIELDS {
+                let filled = links.is_filled(key);
+                let mut on = filled && links.is_enabled(key);
+                let resp = ui
+                    .add_enabled(filled, egui::Checkbox::without_text(&mut on))
+                    .on_hover_text("Галочка — добавлять эту ссылку в описание")
+                    .on_disabled_hover_text("Сначала вставьте ссылку");
+                if resp.changed() {
+                    links.set_enabled(key, on);
+                }
                 ui.label(theme::dim(label));
-                ui.add(
-                    TextEdit::singleline(value)
-                        .hint_text(hint)
-                        .desired_width(f32::INFINITY),
-                );
+                if let Some(url) = links.url_mut(key) {
+                    ui.add(
+                        TextEdit::singleline(url)
+                            .hint_text(hint)
+                            .desired_width(f32::INFINITY),
+                    );
+                }
                 ui.end_row();
             }
         });

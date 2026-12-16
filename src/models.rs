@@ -77,14 +77,14 @@ impl Platform {
             Platform::YouTube => {
                 "YouTube live stream / VOD. Titles: max 100 characters, ideally 45-70, the strongest hook in the first 40 characters. \
                  Description: first 2 lines are a hook (they show before 'Show more'), then what happens on the stream, \
-                 then the links block (only if links are given), schedule, a short call to subscribe, and 3 hashtags at the very end. \
+                 then the links block (only if links are given), schedule (only if requested), a short call to subscribe, and 3 hashtags at the very end. \
                  Tags: 35-45 search tags ordered from most to least important (game name and its spellings, mode, rank, season, \
                  language, 'стрим', long-tail search phrases). Aim for about 550 characters in total: the app trims the least \
                  important tags at the end to fit YouTube's 500-character limit."
             }
             Platform::Twitch => {
                 "Twitch live stream. Titles: max 140 characters, energetic, can include one short [TAG] like [RU] or [!drops]. \
-                 Description: text for the 'About' panel / go-live announcement in Telegram or Discord: short, with links block and schedule. \
+                 Description: text for the 'About' panel / go-live announcement in Telegram or Discord: short, with links block and schedule (only if given). \
                  Tags: up to 10 Twitch tags, each max 25 characters, letters and digits only, no spaces (CamelCase allowed)."
             }
             Platform::TikTok => {
@@ -204,7 +204,8 @@ pub struct GenerationRequest {
     pub language: OutputLanguage,
     pub channel_name: String,
     pub links: Vec<(String, String)>,
-    pub schedule: String,
+    /// `None` — расписание в описание не ставить; `Some("")` — плейсхолдер.
+    pub schedule: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
