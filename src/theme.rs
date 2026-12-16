@@ -297,6 +297,15 @@ pub fn error_frame() -> Frame {
         .inner_margin(Margin::same(sizes::CARD_PADDING))
 }
 
+/// Рамка редактора списка «Мои игры».
+pub fn editor_frame() -> Frame {
+    Frame::new()
+        .fill(colors::CARD)
+        .stroke(Stroke::new(1.0, colors::CARD_BORDER))
+        .corner_radius(CornerRadius::same(sizes::RADIUS + 2))
+        .inner_margin(Margin::same(10))
+}
+
 pub fn modal_frame() -> Frame {
     Frame::new()
         .fill(colors::SIDEBAR)
@@ -425,6 +434,23 @@ pub fn small_toggle(text: &str, selected: bool) -> Button<'static> {
         .fill(fill)
         .stroke(stroke)
         .corner_radius(CornerRadius::same(sizes::CHIP_RADIUS))
+}
+
+/// Кнопка без рамки, похожая на ссылку («✏ Изменить»).
+pub fn text_button(text: &str) -> Button<'static> {
+    Button::new(
+        RichText::new(text.to_string())
+            .size(fonts::SMALL + 0.5)
+            .color(colors::ACCENT_HOVER),
+    )
+    .frame(false)
+}
+
+/// Квадратная кнопка с иконкой (▲ ▼ 🗑 в редакторе списка).
+pub fn icon_button(icon: &str, size: f32) -> Button<'static> {
+    Button::new(RichText::new(icon.to_string()).size(fonts::SMALL + 1.0).color(colors::TEXT_DIM))
+        .min_size(Vec2::new(size, size))
+        .corner_radius(CornerRadius::same(sizes::RADIUS))
 }
 
 /// Маленький чип недавней игры.

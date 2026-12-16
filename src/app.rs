@@ -74,6 +74,20 @@ impl StreamApp {
                 self.state.config.forget_game(&game);
                 self.persist();
             }
+            UiAction::SaveCurrentGame => {
+                let game = self.state.input.game.trim().to_string();
+                if self.state.config.save_game(&game) {
+                    self.persist();
+                    self.notify(&format!("«{game}» добавлена в «Мои игры»"), false);
+                }
+            }
+            UiAction::SaveGamesList => {
+                if let Some(list) = self.state.games_editor.take() {
+                    self.state.config.set_saved_games(list);
+                    self.persist();
+                    self.notify("Список «Мои игры» сохранён", false);
+                }
+            }
             UiAction::PersistConfig => self.persist(),
         }
     }
@@ -170,6 +184,7 @@ impl StreamApp {
         }
         // История и последние выборы живут в основном конфиге — не затираем их черновиком.
         draft.recent_games = self.state.config.recent_games.clone();
+        draft.saved_games = self.state.config.saved_games.clone();
         draft.selected_platforms = self.state.config.selected_platforms.clone();
         draft.last_content_type = self.state.config.last_content_type.clone();
 

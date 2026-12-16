@@ -13,9 +13,9 @@ use egui::{
     Align, ComboBox, Key, Layout, Modifiers, RichText, ScrollArea, Sides, TextEdit, Ui, Vec2,
 };
 
-use crate::config::{MODEL_PRESETS, SocialLinks};
+use crate::config::{AppConfig, MODEL_PRESETS, SocialLinks};
 use crate::models::{
-    AppState, CONTENT_TYPES, ErrorView, GAME_PRESETS, OutputLanguage, Platform, PlatformContent,
+    AppState, CONTENT_TYPES, ErrorView, OutputLanguage, Platform, PlatformContent,
     Status, UiAction, YOUTUBE_TAGS_LIMIT, youtube_tags_length,
 };
 use crate::theme::{self, colors, sizes};
@@ -166,19 +166,53 @@ fn platforms_section(ui: &mut Ui, state: &mut AppState) {
 
 fn game_section(ui: &mut Ui, state: &mut AppState, actions: &mut Vec<UiAction>) {
     ui.label(theme::section_title("Игра"));
-    ui.add(
-        TextEdit::singleline(&mut state.input.game)
-            .hint_text("Например: Apex Legends")
-            .desired_width(f32::INFINITY),
-    );
 
-    let recent = state.config.recent_games.clone();
+    // Поле ввода + «Сохранить в Мои игры».
+    let game_empty = state.input.game.trim().is_empty();
+    let can_save = !game_empty && !state.config.is_saved_game(&state.input.game);
+    ui.horizontal(|ui| {
+        let save_w = 112.0;
+        ui.add(
+            TextEdit::singleline(&mut state.input.game)
+                .hint_text("Например: Apex Legends")
+                .desired_width(ui.available_width() - save_w - ui.spacing().item_spacing.x),
+        );
+        let resp = ui
+            .add_enabled(
+                can_save,
+                theme::secondary_button("⭐ Сохранить").min_size(Vec2::new(save_w, 0.0)),
+            )
+            .on_hover_text("Добавить игру в «Мои игры»")
+            .on_disabled_hover_text(if game_empty {
+                "Введите название игры"
+            } else {
+                "Эта игра уже есть в «Мои игры»"
+            });
+        if resp.clicked() {
+            actions.push(UiAction::SaveCurrentGame);
+        }
+    });
+
+    if state.games_editor.is_some() {
+        games_editor(ui, state, actions);
+        return;
+    }
+
+    // Недавние — только те, которых ещё нет в «Мои игры».
+    let recent: Vec<String> = state
+        .config
+        .recent_games
+        .iter()
+        .filter(|g| !state.config.is_saved_game(g))
+        .cloned()
+        .collect();
     if !recent.is_empty() {
         ui.label(theme::field_label("Недавние  (ПКМ — убрать из истории)"));
         ui.horizontal_wrapped(|ui| {
             for game in &recent {
+                let selected = same_game(game, &state.input.game);
                 let resp = ui
-                    .add(theme::small_chip(game))
+                    .add(theme::small_toggle(game, selected))
                     .on_hover_text("Клик — выбрать, правый клик — удалить из истории");
                 if resp.clicked() {
                     state.input.game = game.clone();
@@ -190,21 +224,123 @@ fn game_section(ui: &mut Ui, state: &mut AppState, actions: &mut Vec<UiAction>) 
         });
     }
 
-    let presets: Vec<&str> = GAME_PRESETS
-        .iter()
-        .copied()
-        .filter(|p| !recent.iter().any(|r| r.eq_ignore_ascii_case(p)))
-        .collect();
-    if !presets.is_empty() {
-        ui.label(theme::field_label("Популярные"));
+    // Мои игры.
+    ui.horizontal(|ui| {
+        ui.label(theme::field_label("Мои игры"));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add(theme::text_button("✏ Изменить"))
+                .on_hover_text("Переименовать, удалить, поменять порядок или добавить игры")
+                .clicked()
+            {
+                state.games_editor = Some(state.config.saved_games.clone());
+            }
+        });
+    });
+    if state.config.saved_games.is_empty() {
+        ui.label(theme::faint(
+            "Список пуст — введите игру и нажмите «⭐ Сохранить».",
+        ));
+    } else {
+        let saved = state.config.saved_games.clone();
         ui.horizontal_wrapped(|ui| {
-            for preset in presets {
-                if ui.add(theme::small_chip(preset)).clicked() {
-                    state.input.game = preset.to_string();
+            for game in &saved {
+                let selected = same_game(game, &state.input.game);
+                if ui.add(theme::small_toggle(game, selected)).clicked() {
+                    state.input.game = game.clone();
                 }
             }
         });
     }
+}
+
+/// Режим редактирования «Мои игры»: переименование, порядок, удаление, добавление.
+fn games_editor(ui: &mut Ui, state: &mut AppState, actions: &mut Vec<UiAction>) {
+    let Some(list) = state.games_editor.as_mut() else {
+        return;
+    };
+    let mut cancel = false;
+
+    ui.label(theme::field_label("Мои игры — редактирование"));
+    theme::editor_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        if list.is_empty() {
+            ui.label(theme::faint("Пока пусто — добавьте первую игру."));
+        }
+
+        let count = list.len();
+        let mut swap: Option<(usize, usize)> = None;
+        let mut remove: Option<usize> = None;
+        for (i, game) in list.iter_mut().enumerate() {
+            // Справа налево: сначала кнопки, затем поле занимает всё оставшееся место.
+            let row = Vec2::new(ui.available_width(), ui.spacing().interact_size.y);
+            ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+                let btn_w = 28.0;
+                if ui
+                    .add(theme::icon_button("🗑", btn_w))
+                    .on_hover_text("Удалить")
+                    .clicked()
+                {
+                    remove = Some(i);
+                }
+                if ui
+                    .add_enabled(i + 1 < count, theme::icon_button("▼", btn_w))
+                    .on_hover_text("Ниже")
+                    .clicked()
+                {
+                    swap = Some((i, i + 1));
+                }
+                if ui
+                    .add_enabled(i > 0, theme::icon_button("▲", btn_w))
+                    .on_hover_text("Выше")
+                    .clicked()
+                {
+                    swap = Some((i, i - 1));
+                }
+                ui.add(
+                    TextEdit::singleline(game)
+                        .hint_text("Название игры")
+                        .desired_width(ui.available_width()),
+                );
+            });
+        }
+        if let Some((a, b)) = swap {
+            list.swap(a, b);
+        }
+        if let Some(i) = remove {
+            list.remove(i);
+        }
+
+        ui.horizontal(|ui| {
+            if ui.add(theme::secondary_button("+ Добавить игру")).clicked() {
+                list.push(String::new());
+            }
+            if ui
+                .add(theme::text_button("↺ Стандартный набор"))
+                .on_hover_text("Вернуть стандартный список игр")
+                .clicked()
+            {
+                *list = AppConfig::default_saved_games();
+            }
+        });
+    });
+
+    ui.horizontal(|ui| {
+        if ui.add(theme::primary_button("Сохранить список")).clicked() {
+            actions.push(UiAction::SaveGamesList);
+        }
+        if ui.add(theme::secondary_button("Отмена")).clicked() {
+            cancel = true;
+        }
+    });
+    if cancel {
+        state.games_editor = None;
+    }
+}
+
+fn same_game(a: &str, b: &str) -> bool {
+    let b = b.trim();
+    !b.is_empty() && a.to_lowercase() == b.to_lowercase()
 }
 
 fn content_type_section(ui: &mut Ui, state: &mut AppState) {

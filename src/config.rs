@@ -1,4 +1,4 @@
-//! Сохранение и загрузка настроек: API-ключ, модель, история игр, ссылки на соцсети.
+//! Сохранение и загрузка настроек: API-ключ, модель, история и список «Мои игры», ссылки на соцсети.
 //!
 //! Файл лежит в папке пользователя (на Windows: `%APPDATA%\StreamTitleGenerator\config.json`),
 //! а не рядом с `.exe`, поэтому ключ никогда не попадёт в git.
@@ -8,11 +8,12 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::models::{OutputLanguage, Platform};
+use crate::models::{GAME_PRESETS, OutputLanguage, Platform};
 
 const APP_DIR: &str = "StreamTitleGenerator";
 const FILE_NAME: &str = "config.json";
 const MAX_RECENT_GAMES: usize = 12;
+const MAX_SAVED_GAMES: usize = 50;
 
 /// Модель по умолчанию. Список моделей можно обновить из окна настроек.
 pub const DEFAULT_MODEL: &str = "gemini-2.5-flash";
@@ -73,6 +74,8 @@ pub struct AppConfig {
     pub links: SocialLinks,
     pub schedule: String,
     pub recent_games: Vec<String>,
+    /// «Мои игры» — список, который пользователь сам пополняет и редактирует.
+    pub saved_games: Vec<String>,
     pub selected_platforms: Vec<Platform>,
     pub last_content_type: String,
 }
@@ -87,6 +90,7 @@ impl Default for AppConfig {
             links: SocialLinks::default(),
             schedule: String::new(),
             recent_games: Vec::new(),
+            saved_games: GAME_PRESETS.iter().map(|g| g.to_string()).collect(),
             selected_platforms: vec![Platform::YouTube],
             last_content_type: String::new(),
         }
@@ -148,6 +152,39 @@ impl AppConfig {
     pub fn forget_game(&mut self, game: &str) {
         self.recent_games.retain(|g| g != game);
     }
+
+    pub fn is_saved_game(&self, game: &str) -> bool {
+        let lower = game.trim().to_lowercase();
+        !lower.is_empty() && self.saved_games.iter().any(|g| g.to_lowercase() == lower)
+    }
+
+    /// Добавляет игру в «Мои игры». Возвращает `false`, если она там уже есть или пустая.
+    pub fn save_game(&mut self, game: &str) -> bool {
+        let game = game.trim();
+        if game.is_empty() || self.is_saved_game(game) {
+            return false;
+        }
+        self.saved_games.push(game.to_string());
+        self.saved_games.truncate(MAX_SAVED_GAMES);
+        true
+    }
+
+    /// Заменяет «Мои игры» отредактированным списком: без пустых строк и дублей.
+    pub fn set_saved_games(&mut self, games: Vec<String>) {
+        let mut out: Vec<String> = Vec::new();
+        for g in games {
+            let g = g.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !g.is_empty() && !out.iter().any(|x| x.to_lowercase() == g.to_lowercase()) {
+                out.push(g);
+            }
+        }
+        out.truncate(MAX_SAVED_GAMES);
+        self.saved_games = out;
+    }
+
+    pub fn default_saved_games() -> Vec<String> {
+        GAME_PRESETS.iter().map(|g| g.to_string()).collect()
+    }
 }
 
 #[cfg(test)]
@@ -167,6 +204,28 @@ mod tests {
             cfg.recent_games.iter().filter(|g| g.to_lowercase() == "game 19").count(),
             1
         );
+    }
+
+    #[test]
+    fn saved_games_add_edit_and_dedupe() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.is_saved_game("apex legends"));
+        assert!(!cfg.save_game("  Apex Legends "));
+        assert!(cfg.save_game("Marvel Rivals"));
+        assert_eq!(cfg.saved_games.last().unwrap(), "Marvel Rivals");
+        cfg.set_saved_games(vec![
+            " Fortnite  Zero Build ".into(),
+            "".into(),
+            "fortnite zero build".into(),
+            "Deadlock".into(),
+        ]);
+        assert_eq!(cfg.saved_games, vec!["Fortnite Zero Build", "Deadlock"]);
+    }
+
+    #[test]
+    fn old_config_gets_default_saved_games() {
+        let old: AppConfig = serde_json::from_str(r#"{"recent_games":["Fortnite"]}"#).unwrap();
+        assert_eq!(old.saved_games, AppConfig::default_saved_games());
     }
 
     #[test]

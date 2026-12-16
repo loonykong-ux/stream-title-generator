@@ -118,7 +118,7 @@ pub fn youtube_tags_length(items: &[String]) -> usize {
     tags + items.len().saturating_sub(1)
 }
 
-/// Быстрые пресеты популярных игр (показываются, пока история пустая).
+/// Стартовый набор для списка «Мои игры» (пользователь может его менять).
 pub const GAME_PRESETS: &[&str] = &[
     "Apex Legends",
     "Fortnite",
@@ -300,6 +300,9 @@ pub struct AppState {
     pub result: Option<GenerationResult>,
     pub active_tab: usize,
 
+    /// Черновик списка «Мои игры»: `Some`, пока включён режим редактирования.
+    pub games_editor: Option<Vec<String>>,
+
     /// Черновик настроек: `Some`, пока открыто модальное окно.
     pub settings_draft: Option<AppConfig>,
     pub show_api_key: bool,
@@ -335,6 +338,7 @@ impl AppState {
             status: Status::Idle,
             result: None,
             active_tab: 0,
+            games_editor: None,
             settings_draft: None,
             show_api_key: false,
             available_models: Vec::new(),
@@ -365,6 +369,10 @@ pub enum UiAction {
     CancelSettings,
     FetchModels,
     RemoveRecentGame(String),
+    /// Добавить игру из поля ввода в «Мои игры».
+    SaveCurrentGame,
+    /// Сохранить отредактированный список «Мои игры» (из `games_editor`).
+    SaveGamesList,
     /// Сохранить настройки на диск (например, после смены языка).
     PersistConfig,
 }
