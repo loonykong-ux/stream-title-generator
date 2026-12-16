@@ -1,0 +1,834 @@
+//! Вся вёрстка интерфейса. Здесь только отрисовка и сбор действий пользователя:
+//! никаких HTTP-запросов, файлов и буфера обмена — это делает `app.rs`.
+//!
+//! Структура экрана:
+//! ┌──────────────── верхняя панель ────────────────┐
+//! │ панель ввода │        область результатов      │
+//! └──────────────── строка статуса ────────────────┘
+//! + модальное окно настроек.
+
+use std::time::{Duration, Instant};
+
+use egui::{
+    Align, ComboBox, Key, Layout, Modifiers, RichText, ScrollArea, Sides, TextEdit, Ui, Vec2,
+};
+
+use crate::config::{MODEL_PRESETS, SocialLinks};
+use crate::models::{
+    AppState, CONTENT_TYPES, ErrorView, GAME_PRESETS, OutputLanguage, Platform, PlatformContent,
+    Status, UiAction,
+};
+use crate::theme::{self, colors, sizes};
+
+const AI_STUDIO_URL: &str = "https://aistudio.google.com/apikey";
+
+/// Точка входа отрисовки: вызывается каждый кадр, возвращает действия пользователя.
+pub fn draw(ui: &mut Ui, state: &mut AppState) -> Vec<UiAction> {
+    let mut actions = Vec::new();
+    let ctx = ui.ctx().clone();
+
+    // Ctrl+Enter — быстрый запуск генерации (перехватываем до текстовых полей).
+    if state.settings_draft.is_none()
+        && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter))
+    {
+        actions.push(UiAction::Generate);
+    }
+
+    egui::Panel::top("top_bar")
+        .frame(theme::top_bar_frame())
+        .show(ui, |ui| top_bar(ui, state, &mut actions));
+
+    egui::Panel::bottom("status_bar")
+        .frame(theme::status_bar_frame())
+        .show(ui, |ui| status_bar(ui, state));
+
+    egui::Panel::left("input_panel")
+        .frame(theme::side_panel_frame())
+        .resizable(false)
+        .exact_size(sizes::SIDE_PANEL_WIDTH)
+        .show(ui, |ui| input_panel(ui, state, &mut actions));
+
+    egui::CentralPanel::default()
+        .frame(theme::central_frame())
+        .show(ui, |ui| results_area(ui, state, &mut actions));
+
+    if state.settings_draft.is_some() {
+        settings_modal(&ctx, state, &mut actions);
+    }
+
+    expire_feedback(&ctx, state);
+    actions
+}
+
+// ---------------------------------------------------------------------------
+// Верхняя панель
+// ---------------------------------------------------------------------------
+
+fn top_bar(ui: &mut Ui, state: &AppState, actions: &mut Vec<UiAction>) {
+    Sides::new().height(36.0).show(
+        ui,
+        |ui| {
+            ui.label(RichText::new("▶").size(20.0).color(colors::ACCENT));
+            ui.label(theme::app_title("Stream Title Generator"));
+            ui.add_space(6.0);
+            ui.label(theme::faint("названия · описания · теги · превью"));
+        },
+        |ui| {
+            if ui.add(theme::secondary_button("⚙ Настройки")).clicked() {
+                actions.push(UiAction::OpenSettings);
+            }
+            ui.add_space(4.0);
+            if state.config.api_key.trim().is_empty() {
+                ui.label(RichText::new("API-ключ не задан").color(colors::WARNING));
+                ui.label(RichText::new("●").color(colors::WARNING));
+            } else {
+                ui.label(theme::dim(state.config.model.clone()));
+                ui.label(RichText::new("●").color(colors::SUCCESS));
+            }
+        },
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Строка статуса
+// ---------------------------------------------------------------------------
+
+fn status_bar(ui: &mut Ui, state: &AppState) {
+    Sides::new().height(22.0).show(
+        ui,
+        |ui| {
+            if let Some(notice) = &state.notice {
+                let color = if notice.is_error { colors::ERROR } else { colors::SUCCESS };
+                ui.label(RichText::new(&notice.text).size(theme::fonts::SMALL).color(color));
+                return;
+            }
+            let text = match &state.status {
+                Status::Idle => "Готово к работе".to_string(),
+                Status::Loading { started } => format!(
+                    "Запрос к {} … {:.0} с",
+                    state.config.model,
+                    started.elapsed().as_secs_f32()
+                ),
+                Status::Done { seconds } => format!("✔ Сгенерировано за {seconds:.1} с"),
+                Status::Error(e) => format!("Ошибка: {}", e.title),
+            };
+            ui.label(theme::faint(text));
+        },
+        |ui| {
+            ui.label(theme::faint(concat!("v", env!("CARGO_PKG_VERSION"))));
+        },
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Панель ввода
+// ---------------------------------------------------------------------------
+
+fn input_panel(ui: &mut Ui, state: &mut AppState, actions: &mut Vec<UiAction>) {
+    ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            platforms_section(ui, state);
+            ui.add_space(sizes::SECTION_GAP);
+            game_section(ui, state, actions);
+            ui.add_space(sizes::SECTION_GAP);
+            content_type_section(ui, state);
+            ui.add_space(sizes::SECTION_GAP);
+            details_section(ui, state);
+            ui.add_space(sizes::SECTION_GAP);
+            language_section(ui, state, actions);
+            ui.add_space(sizes::SECTION_GAP + 4.0);
+            generate_button(ui, state, actions);
+        });
+}
+
+fn platforms_section(ui: &mut Ui, state: &mut AppState) {
+    ui.label(theme::section_title("Платформы"));
+    ui.horizontal_wrapped(|ui| {
+        for p in Platform::ALL {
+            let selected = state.input.platforms.contains(&p);
+            if ui
+                .add(theme::chip(p.label(), selected, theme::platform_color(p)))
+                .clicked()
+            {
+                state.input.toggle_platform(p);
+            }
+        }
+    });
+    if state.input.platforms.is_empty() {
+        ui.label(
+            RichText::new("Выберите хотя бы одну платформу")
+                .size(theme::fonts::SMALL)
+                .color(colors::WARNING),
+        );
+    }
+}
+
+fn game_section(ui: &mut Ui, state: &mut AppState, actions: &mut Vec<UiAction>) {
+    ui.label(theme::section_title("Игра"));
+    ui.add(
+        TextEdit::singleline(&mut state.input.game)
+            .hint_text("Например: Apex Legends")
+            .desired_width(f32::INFINITY),
+    );
+
+    let recent = state.config.recent_games.clone();
+    if !recent.is_empty() {
+        ui.label(theme::field_label("Недавние  (ПКМ — убрать из истории)"));
+        ui.horizontal_wrapped(|ui| {
+            for game in &recent {
+                let resp = ui
+                    .add(theme::small_chip(game))
+                    .on_hover_text("Клик — выбрать, правый клик — удалить из истории");
+                if resp.clicked() {
+                    state.input.game = game.clone();
+                }
+                if resp.secondary_clicked() {
+                    actions.push(UiAction::RemoveRecentGame(game.clone()));
+                }
+            }
+        });
+    }
+
+    let presets: Vec<&str> = GAME_PRESETS
+        .iter()
+        .copied()
+        .filter(|p| !recent.iter().any(|r| r.eq_ignore_ascii_case(p)))
+        .collect();
+    if !presets.is_empty() {
+        ui.label(theme::field_label("Популярные"));
+        ui.horizontal_wrapped(|ui| {
+            for preset in presets {
+                if ui.add(theme::small_chip(preset)).clicked() {
+                    state.input.game = preset.to_string();
+                }
+            }
+        });
+    }
+}
+
+fn content_type_section(ui: &mut Ui, state: &mut AppState) {
+    ui.label(theme::section_title("Тип контента"));
+    ui.horizontal_wrapped(|ui| {
+        for t in CONTENT_TYPES {
+            let selected = state.input.content_type == *t;
+            if ui.add(theme::small_toggle(t, selected)).clicked() {
+                state.input.content_type = t.to_string();
+            }
+        }
+    });
+    ui.add(
+        TextEdit::singleline(&mut state.input.content_type)
+            .hint_text("…или впишите свой вариант")
+            .desired_width(f32::INFINITY),
+    );
+}
+
+fn details_section(ui: &mut Ui, state: &mut AppState) {
+    ui.horizontal(|ui| {
+        ui.label(theme::section_title("Детали стрима"));
+        ui.label(theme::faint("необязательно"));
+    });
+    ui.add(
+        TextEdit::multiline(&mut state.input.details)
+            .hint_text("Цель стрима, режим, ранг, ивенты, розыгрыши, гости, новый сезон…")
+            .desired_rows(sizes::DETAILS_ROWS)
+            .desired_width(f32::INFINITY),
+    );
+}
+
+fn language_section(ui: &mut Ui, state: &mut AppState, actions: &mut Vec<UiAction>) {
+    ui.horizontal(|ui| {
+        ui.label(theme::field_label("Язык текста:"));
+        for lang in OutputLanguage::ALL {
+            let selected = state.config.language == lang;
+            if ui
+                .add(theme::chip(lang.label(), selected, colors::ACCENT))
+                .clicked()
+                && !selected
+            {
+                state.config.language = lang;
+                actions.push(UiAction::PersistConfig);
+            }
+        }
+    });
+}
+
+fn generate_button(ui: &mut Ui, state: &AppState, actions: &mut Vec<UiAction>) {
+    let loading = state.is_loading();
+    let enabled = state.input.is_ready() && !loading;
+    let label = if loading { "Генерирую…" } else { "✨ Сгенерировать" };
+    let button = theme::primary_button(label)
+        .min_size(Vec2::new(ui.available_width(), sizes::PRIMARY_BUTTON_HEIGHT));
+
+    let resp = ui
+        .add_enabled(enabled, button)
+        .on_disabled_hover_text(if loading {
+            "Генерация уже идёт"
+        } else {
+            "Выберите платформу и укажите игру"
+        });
+    if resp.clicked() {
+        actions.push(UiAction::Generate);
+    }
+    ui.vertical_centered(|ui| ui.label(theme::faint("Ctrl + Enter — быстрый запуск")));
+}
+
+// ---------------------------------------------------------------------------
+// Область результатов
+// ---------------------------------------------------------------------------
+
+fn results_area(ui: &mut Ui, state: &mut AppState, actions: &mut Vec<UiAction>) {
+    let status = state.status.clone();
+    match status {
+        Status::Loading { started } => {
+            loading_card(ui, state, started);
+            return;
+        }
+        Status::Error(err) => {
+            error_card(ui, state, &err, actions);
+            ui.add_space(sizes::SECTION_GAP);
+        }
+        _ => {}
+    }
+
+    if state.result.is_some() {
+        results_view(ui, state, actions);
+    } else if !matches!(state.status, Status::Error(_)) {
+        empty_card(ui, state, actions);
+    }
+}
+
+fn empty_card(ui: &mut Ui, state: &AppState, actions: &mut Vec<UiAction>) {
+    ui.add_space(40.0);
+    ui.vertical_centered(|ui| {
+        ui.set_max_width(520.0);
+        theme::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("🎮").size(40.0));
+                ui.add_space(4.0);
+                if state.config.api_key.trim().is_empty() {
+                    ui.label(theme::section_title("Сначала добавьте Gemini API Key"));
+                    ui.label(theme::dim(
+                        "Ключ бесплатный и создаётся за минуту в Google AI Studio.",
+                    ));
+                    ui.add_space(8.0);
+                    if ui.add(theme::primary_button("⚙ Открыть настройки")).clicked() {
+                        actions.push(UiAction::OpenSettings);
+                    }
+                    ui.hyperlink_to("Получить ключ в Google AI Studio", AI_STUDIO_URL);
+                } else {
+                    ui.label(theme::section_title("Готово к генерации"));
+                    ui.label(theme::dim(
+                        "Выберите платформы, укажите игру и нажмите «Сгенерировать».",
+                    ));
+                    ui.label(theme::faint(
+                        "Получите 5 названий, описание, теги и промт для превью под каждую платформу.",
+                    ));
+                }
+            });
+        });
+    });
+}
+
+fn loading_card(ui: &mut Ui, state: &AppState, started: Instant) {
+    ui.add_space(40.0);
+    ui.vertical_centered(|ui| {
+        ui.set_max_width(520.0);
+        theme::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                ui.add(egui::Spinner::new().size(36.0).color(colors::ACCENT));
+                ui.add_space(6.0);
+                ui.label(theme::section_title("Gemini пишет тексты…"));
+                let platforms: Vec<&str> =
+                    state.input.platforms.iter().map(|p| p.label()).collect();
+                ui.label(theme::dim(format!("Платформы: {}", platforms.join(", "))));
+                ui.label(theme::faint(format!(
+                    "{:.0} с · обычно 5–20 секунд",
+                    started.elapsed().as_secs_f32()
+                )));
+            });
+        });
+    });
+    ui.ctx().request_repaint_after(Duration::from_millis(250));
+}
+
+fn error_card(ui: &mut Ui, state: &mut AppState, err: &ErrorView, actions: &mut Vec<UiAction>) {
+    theme::error_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        Sides::new().show(
+            ui,
+            |ui| {
+                ui.label(
+                    RichText::new(format!("⚠ {}", err.title))
+                        .family(theme::semibold())
+                        .size(theme::fonts::SECTION)
+                        .color(colors::ERROR),
+                );
+            },
+            |ui| {
+                if ui.small_button("✖").on_hover_text("Скрыть").clicked() {
+                    state.status = Status::Idle;
+                }
+            },
+        );
+        ui.add(egui::Label::new(RichText::new(&err.message).color(colors::TEXT)).wrap());
+        if !err.hint.is_empty() {
+            ui.label(theme::dim(&err.hint));
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if err.offer_settings && ui.add(theme::secondary_button("⚙ Открыть настройки")).clicked() {
+                actions.push(UiAction::OpenSettings);
+            }
+            if state.input.is_ready() && ui.add(theme::secondary_button("🔄 Повторить")).clicked() {
+                actions.push(UiAction::Generate);
+            }
+            if err.message.contains("aistudio") || err.hint.contains("aistudio") {
+                ui.hyperlink_to("Google AI Studio", AI_STUDIO_URL);
+            }
+        });
+    });
+}
+
+fn results_view(ui: &mut Ui, state: &mut AppState, actions: &mut Vec<UiAction>) {
+    let AppState {
+        result,
+        active_tab,
+        copied,
+        ..
+    } = state;
+    let Some(result) = result.as_mut() else {
+        return;
+    };
+    if result.platforms.is_empty() {
+        return;
+    }
+    if *active_tab >= result.platforms.len() {
+        *active_tab = 0;
+    }
+    let current = *active_tab;
+    let all_text = result.platforms[current].as_plain_text();
+    let all_id = format!("{}:all", result.platforms[current].platform);
+
+    // Вкладки платформ + «Копировать всё».
+    let mut clicked_tab = None;
+    Sides::new().height(34.0).show(
+        ui,
+        |ui| {
+            for (i, pc) in result.platforms.iter().enumerate() {
+                let color = Platform::from_label(&pc.platform)
+                    .map(theme::platform_color)
+                    .unwrap_or(colors::ACCENT);
+                if ui.add(theme::chip(&pc.platform, i == current, color)).clicked() {
+                    clicked_tab = Some(i);
+                }
+            }
+        },
+        |ui| {
+            copy_button(ui, copied, &all_id, &all_text, actions);
+            ui.label(theme::faint("всё сразу:"));
+        },
+    );
+    if let Some(i) = clicked_tab {
+        *active_tab = i;
+    }
+    ui.add_space(6.0);
+
+    let pc = &mut result.platforms[*active_tab];
+    ScrollArea::vertical()
+        .id_salt(("results_scroll", *active_tab))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            titles_card(ui, pc, copied, actions);
+            ui.add_space(sizes::SECTION_GAP);
+            description_card(ui, pc, copied, actions);
+            ui.add_space(sizes::SECTION_GAP);
+            tags_card(ui, pc, copied, actions);
+            ui.add_space(sizes::SECTION_GAP);
+            thumbnail_card(ui, pc, copied, actions);
+            ui.add_space(sizes::SECTION_GAP);
+        });
+}
+
+type Copied = Option<(String, Instant)>;
+
+fn titles_card(ui: &mut Ui, pc: &PlatformContent, copied: &Copied, actions: &mut Vec<UiAction>) {
+    theme::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let all = pc.titles.join("\n");
+        card_header(ui, "Названия", &format!("{} вариантов", pc.titles.len()), |ui| {
+            copy_button(ui, copied, &format!("{}:titles", pc.platform), &all, actions);
+        });
+        ui.add_space(4.0);
+        for (i, title) in pc.titles.iter().enumerate() {
+            egui::Frame::new()
+                .fill(colors::INPUT_BG)
+                .corner_radius(sizes::RADIUS)
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    Sides::new().shrink_left().wrap().show(
+                        ui,
+                        |ui| {
+                            ui.label(
+                                RichText::new(format!("{}.", i + 1)).color(colors::ACCENT_HOVER),
+                            );
+                            ui.add(egui::Label::new(RichText::new(title).size(16.0)).wrap());
+                        },
+                        |ui| {
+                            copy_button(
+                                ui,
+                                copied,
+                                &format!("{}:title:{i}", pc.platform),
+                                title,
+                                actions,
+                            );
+                            ui.label(theme::faint(format!("{} симв.", title.chars().count())));
+                        },
+                    );
+                });
+        }
+    });
+}
+
+fn description_card(
+    ui: &mut Ui,
+    pc: &mut PlatformContent,
+    copied: &Copied,
+    actions: &mut Vec<UiAction>,
+) {
+    theme::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let id = format!("{}:description", pc.platform);
+        let text = pc.description.clone();
+        card_header(ui, "Описание", "можно отредактировать перед копированием", |ui| {
+            copy_button(ui, copied, &id, &text, actions);
+        });
+        ui.add(
+            TextEdit::multiline(&mut pc.description)
+                .desired_rows(6)
+                .desired_width(f32::INFINITY),
+        );
+    });
+}
+
+fn tags_card(ui: &mut Ui, pc: &PlatformContent, copied: &Copied, actions: &mut Vec<UiAction>) {
+    theme::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        card_header(ui, "Теги и хэштеги", &format!("{} шт.", pc.tags.items.len()), |_| {});
+        ui.horizontal_wrapped(|ui| {
+            for tag in &pc.tags.items {
+                ui.add(theme::small_chip(tag).sense(egui::Sense::hover()));
+            }
+        });
+        ui.add_space(6.0);
+        tag_line(
+            ui,
+            "Через запятую",
+            &pc.tags.comma_line,
+            &format!("{}:tags_comma", pc.platform),
+            copied,
+            actions,
+        );
+        tag_line(
+            ui,
+            "Хэштеги",
+            &pc.tags.hashtag_line,
+            &format!("{}:tags_hash", pc.platform),
+            copied,
+            actions,
+        );
+    });
+}
+
+fn tag_line(
+    ui: &mut Ui,
+    label: &str,
+    text: &str,
+    id: &str,
+    copied: &Copied,
+    actions: &mut Vec<UiAction>,
+) {
+    ui.label(theme::field_label(label));
+    egui::Frame::new()
+        .fill(colors::INPUT_BG)
+        .corner_radius(sizes::RADIUS)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            Sides::new().shrink_left().wrap().show(
+                ui,
+                |ui| {
+                    ui.add(egui::Label::new(theme::dim(text)).wrap());
+                },
+                |ui| copy_button(ui, copied, id, text, actions),
+            );
+        });
+}
+
+fn thumbnail_card(
+    ui: &mut Ui,
+    pc: &mut PlatformContent,
+    copied: &Copied,
+    actions: &mut Vec<UiAction>,
+) {
+    theme::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let id = format!("{}:thumb", pc.platform);
+        let text = pc.thumbnail_prompt.clone();
+        card_header(ui, "Промт для превью", "EN · Midjourney / Flux / Imagen", |ui| {
+            copy_button(ui, copied, &id, &text, actions);
+        });
+        ui.add(
+            TextEdit::multiline(&mut pc.thumbnail_prompt)
+                .font(egui::TextStyle::Monospace)
+                .desired_rows(4)
+                .desired_width(f32::INFINITY),
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Общие маленькие компоненты
+// ---------------------------------------------------------------------------
+
+fn card_header(ui: &mut Ui, title: &str, subtitle: &str, add_right: impl FnOnce(&mut Ui)) {
+    Sides::new().show(
+        ui,
+        |ui| {
+            ui.label(theme::section_title(title));
+            if !subtitle.is_empty() {
+                ui.label(theme::faint(subtitle));
+            }
+        },
+        add_right,
+    );
+}
+
+fn copy_button(ui: &mut Ui, copied: &Copied, id: &str, text: &str, actions: &mut Vec<UiAction>) {
+    let is_copied = copied.as_ref().is_some_and(|(cid, at)| {
+        cid == id && at.elapsed().as_secs_f32() < sizes::COPIED_FEEDBACK_SECS
+    });
+    let button = theme::copy_button(is_copied).min_size(Vec2::new(sizes::COPY_BUTTON_WIDTH, 0.0));
+    if ui.add_enabled(!text.trim().is_empty(), button).clicked() {
+        actions.push(UiAction::Copy {
+            id: id.to_string(),
+            text: text.to_string(),
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Модальное окно настроек
+// ---------------------------------------------------------------------------
+
+fn settings_modal(ctx: &egui::Context, state: &mut AppState, actions: &mut Vec<UiAction>) {
+    let AppState {
+        settings_draft,
+        show_api_key,
+        available_models,
+        models_loading,
+        models_error,
+        config_path,
+        ..
+    } = state;
+    let Some(draft) = settings_draft.as_mut() else {
+        return;
+    };
+
+    let modal = egui::Modal::new(egui::Id::unique("settings_modal"))
+        .frame(theme::modal_frame())
+        .show(ctx, |ui| {
+            ui.set_width(sizes::SETTINGS_WIDTH);
+            ui.label(theme::app_title("Настройки"));
+            ui.add_space(6.0);
+
+            ScrollArea::vertical()
+                .max_height(sizes::SETTINGS_MAX_HEIGHT)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    // Отступ справа, чтобы поля не заезжали под полосу прокрутки.
+                    ui.set_max_width(ui.available_width() - 14.0);
+
+                    // --- Gemini API ---
+                    ui.label(theme::section_title("Gemini API"));
+                    ui.label(theme::field_label("API-ключ"));
+                    ui.horizontal(|ui| {
+                        let toggle_w = 96.0;
+                        ui.add(
+                            TextEdit::singleline(&mut draft.api_key)
+                                .password(!*show_api_key)
+                                .hint_text("AIza…")
+                                .desired_width(ui.available_width() - toggle_w - 8.0),
+                        );
+                        let label = if *show_api_key { "Скрыть" } else { "Показать" };
+                        if ui
+                            .add(theme::secondary_button(label).min_size(Vec2::new(toggle_w, 0.0)))
+                            .clicked()
+                        {
+                            *show_api_key = !*show_api_key;
+                        }
+                    });
+                    ui.hyperlink_to("Получить ключ бесплатно в Google AI Studio", AI_STUDIO_URL);
+
+                    ui.add_space(8.0);
+                    ui.label(theme::field_label("Модель"));
+                    ui.horizontal(|ui| {
+                        let list: Vec<String> = if available_models.is_empty() {
+                            MODEL_PRESETS.iter().map(|s| s.to_string()).collect()
+                        } else {
+                            available_models.clone()
+                        };
+                        ComboBox::from_id_salt("model_combo")
+                            .selected_text(draft.model.clone())
+                            .width(280.0)
+                            .show_ui(ui, |ui| {
+                                for m in list {
+                                    ui.selectable_value(&mut draft.model, m.clone(), m);
+                                }
+                            });
+                        if *models_loading {
+                            ui.spinner();
+                        } else if ui
+                            .add(theme::secondary_button("🔄 Загрузить список"))
+                            .on_hover_text("Получить с сервера модели, доступные для вашего ключа")
+                            .clicked()
+                        {
+                            actions.push(UiAction::FetchModels);
+                        }
+                    });
+                    ui.add(
+                        TextEdit::singleline(&mut draft.model)
+                            .hint_text("или впишите имя модели вручную, например gemini-2.5-flash")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if let Some(err) = models_error.as_ref() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(err).size(theme::fonts::SMALL).color(colors::ERROR),
+                            )
+                            .wrap(),
+                        );
+                    } else if !available_models.is_empty() {
+                        ui.label(theme::faint(format!(
+                            "Доступно моделей для вашего ключа: {}",
+                            available_models.len()
+                        )));
+                    }
+
+                    ui.add_space(sizes::SECTION_GAP);
+                    ui.separator();
+
+                    // --- Канал ---
+                    ui.label(theme::section_title("Канал"));
+                    ui.label(theme::field_label("Ник / название канала"));
+                    ui.add(
+                        TextEdit::singleline(&mut draft.channel_name)
+                            .hint_text("Как к вам обращаются зрители")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.label(theme::field_label("Язык генерации"));
+                    ui.horizontal(|ui| {
+                        for lang in OutputLanguage::ALL {
+                            ui.radio_value(&mut draft.language, lang, lang.label());
+                        }
+                    });
+
+                    ui.add_space(sizes::SECTION_GAP);
+                    ui.separator();
+
+                    // --- Ссылки ---
+                    ui.label(theme::section_title("Постоянные ссылки"));
+                    ui.label(theme::faint(
+                        "Подставляются в описания. Пустые поля заменяются плейсхолдерами.",
+                    ));
+                    links_grid(ui, &mut draft.links);
+
+                    ui.add_space(8.0);
+                    ui.label(theme::field_label("Расписание стримов"));
+                    ui.add(
+                        TextEdit::multiline(&mut draft.schedule)
+                            .hint_text("Например: Пн, Ср, Пт — 20:00")
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY),
+                    );
+
+                    ui.add_space(sizes::SECTION_GAP);
+                    ui.label(theme::faint(format!("Файл настроек: {config_path}")));
+                });
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(theme::primary_button("Сохранить").min_size(Vec2::new(130.0, 36.0)))
+                    .clicked()
+                {
+                    actions.push(UiAction::SaveSettings);
+                }
+                if ui
+                    .add(theme::secondary_button("Отмена").min_size(Vec2::new(100.0, 36.0)))
+                    .clicked()
+                {
+                    actions.push(UiAction::CancelSettings);
+                }
+            });
+        });
+
+    if modal.should_close() {
+        actions.push(UiAction::CancelSettings);
+    }
+}
+
+fn links_grid(ui: &mut Ui, links: &mut SocialLinks) {
+    egui::Grid::new("links_grid")
+        .num_columns(2)
+        .spacing([12.0, 8.0])
+        .show(ui, |ui| {
+            let rows: [(&str, &mut String, &str); 7] = [
+                ("YouTube", &mut links.youtube, "https://youtube.com/@канал"),
+                ("Twitch", &mut links.twitch, "https://twitch.tv/ник"),
+                ("TikTok", &mut links.tiktok, "https://tiktok.com/@ник"),
+                ("Instagram", &mut links.instagram, "https://instagram.com/ник"),
+                ("Telegram", &mut links.telegram, "https://t.me/канал"),
+                ("Discord", &mut links.discord, "https://discord.gg/код"),
+                ("Донаты", &mut links.donate, "Boosty / DonationAlerts / …"),
+            ];
+            for (label, value, hint) in rows {
+                ui.label(theme::dim(label));
+                ui.add(
+                    TextEdit::singleline(value)
+                        .hint_text(hint)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.end_row();
+            }
+        });
+}
+
+// ---------------------------------------------------------------------------
+// Таймеры подсказок
+// ---------------------------------------------------------------------------
+
+/// Убирает «Скопировано!» и уведомления по таймеру и планирует перерисовку.
+fn expire_feedback(ctx: &egui::Context, state: &mut AppState) {
+    if let Some((_, at)) = &state.copied {
+        let left = sizes::COPIED_FEEDBACK_SECS - at.elapsed().as_secs_f32();
+        if left <= 0.0 {
+            state.copied = None;
+        } else {
+            ctx.request_repaint_after(Duration::from_secs_f32(left));
+        }
+    }
+    if let Some(notice) = &state.notice {
+        let left = sizes::NOTICE_SECS - notice.at.elapsed().as_secs_f32();
+        if left <= 0.0 {
+            state.notice = None;
+        } else {
+            ctx.request_repaint_after(Duration::from_secs_f32(left));
+        }
+    }
+}

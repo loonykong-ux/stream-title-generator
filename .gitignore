@@ -1,0 +1,16 @@
+# Сборка Rust
+/target/
+**/*.rs.bk
+*.pdb
+
+# Секреты и локальные настройки (API-ключ никогда не должен попасть в репозиторий)
+.env
+.env.*
+config.json
+
+# IDE и системный мусор
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db

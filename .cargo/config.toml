@@ -1,0 +1,4 @@
+# Статически вшиваем C runtime в .exe, чтобы приложение запускалось на любом Windows
+# без установки "Microsoft Visual C++ Redistributable".
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
