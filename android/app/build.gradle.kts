@@ -54,6 +54,8 @@ android {
 }
 
 dependencies {
+    // Выравнивает версии kotlin-stdlib, которые тянут библиотеки AndroidX (иначе — дубли классов).
+    implementation(platform("org.jetbrains.kotlin:kotlin-bom:1.8.22"))
     implementation("androidx.activity:activity:1.9.3")
     implementation("androidx.core:core:1.15.0")
     implementation("androidx.webkit:webkit:1.12.1")
