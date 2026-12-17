@@ -709,7 +709,7 @@ fn map_api_error(code: u16, body: &str, model: &str) -> GeminiError {
             let retry_after = err.details.iter().find_map(|d| {
                 d.get("retryDelay")
                     .and_then(Value::as_str)
-                    .map(|s| s.replace('s', " сек."))
+                    .map(|s| s.replace('s', " сек"))
             });
             GeminiError::RateLimit { message, retry_after }
         }
@@ -798,7 +798,7 @@ mod tests {
         let quota = r#"{"error":{"code":429,"message":"Quota exceeded","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"37s"}]}}"#;
         match map_api_error(429, quota, "m") {
             GeminiError::RateLimit { retry_after, .. } => {
-                assert_eq!(retry_after.as_deref(), Some("37 сек."))
+                assert_eq!(retry_after.as_deref(), Some("37 сек"))
             }
             other => panic!("unexpected: {other:?}"),
         }

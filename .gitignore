@@ -14,3 +14,13 @@ config.json
 *.swp
 .DS_Store
 Thumbs.db
+
+# Android (Gradle)
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/node_modules/
+android/build.log
+android/dist/
+*.apk

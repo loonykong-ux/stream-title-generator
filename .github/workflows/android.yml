@@ -1,0 +1,87 @@
+name: Android APK
+
+# Собирает APK при каждом изменении папки android/ в ветке main
+# и публикует его в релиз android-v<versionName> (версия — в android/app/build.gradle.kts).
+on:
+  push:
+    branches: [main]
+    paths:
+      - "android/**"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Test app logic (JS)
+        run: npm test
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build release APK
+        run: |
+          chmod +x gradlew
+          set -o pipefail
+          ./gradlew assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log
+
+      - name: Report build errors
+        if: failure()
+        run: |
+          if [ -f build.log ]; then
+            msg=$(grep -E "^e: |error:|ERROR:|What went wrong|Could not|> " build.log | head -60 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=Gradle build failed::${msg}"
+          fi
+
+      - name: Read version
+        id: ver
+        run: echo "name=$(grep -oP 'versionName = "\K[^"]+' app/build.gradle.kts)" >> "$GITHUB_OUTPUT"
+
+      - name: Package APK
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk "dist/stream-title-generator-android-v${{ steps.ver.outputs.name }}.apk"
+          ls -la dist
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stream-title-generator-android
+          path: android/dist/*.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: android-v${{ steps.ver.outputs.name }}
+          name: Android v${{ steps.ver.outputs.name }}
+          target_commitish: ${{ github.sha }}
+          make_latest: false
+          files: android/dist/*.apk
+          body: |
+            APK для Android 8.0 и новее.
+
+            Как установить: скачайте файл `.apk` ниже на телефон, откройте его и разрешите установку из этого источника, если Android спросит.
+            Новые сборки этой версии ставятся поверх старой — настройки и API-ключ сохраняются.

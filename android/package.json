@@ -1,0 +1,9 @@
+{
+  "name": "stream-title-generator-android-web",
+  "private": true,
+  "type": "module",
+  "description": "Логика и интерфейс Android-версии (WebView). Тесты: npm test",
+  "scripts": {
+    "test": "node --test tests/*.test.js"
+  }
+}
