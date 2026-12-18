@@ -13,10 +13,12 @@ use egui::{
     Align, ComboBox, Key, Layout, Modifiers, RichText, ScrollArea, Sides, TextEdit, Ui, Vec2,
 };
 
-use crate::config::{AppConfig, LINK_FIELDS, MODEL_PRESETS, SocialLinks};
+use crate::config::{
+    AppConfig, IMAGE_MODEL_PRESETS, LINK_FIELDS, MODEL_PRESETS, SocialLinks, image_model_note,
+};
 use crate::models::{
-    AppState, CONTENT_TYPES, ErrorView, OutputLanguage, Platform, PlatformContent,
-    Status, UiAction, YOUTUBE_TAGS_LIMIT, youtube_tags_length,
+    AppState, ContentMode, ErrorView, OutputLanguage, Platform, PlatformContent, PreviewState,
+    PreviewStatus, Status, UiAction, YOUTUBE_TAGS_LIMIT, youtube_tags_length,
 };
 use crate::theme::{self, colors, sizes};
 
@@ -98,8 +100,16 @@ fn status_bar(ui: &mut Ui, state: &AppState) {
         ui,
         |ui| {
             if let Some(notice) = &state.notice {
-                let color = if notice.is_error { colors::ERROR } else { colors::SUCCESS };
-                ui.label(RichText::new(&notice.text).size(theme::fonts::SMALL).color(color));
+                let color = if notice.is_error {
+                    colors::ERROR
+                } else {
+                    colors::SUCCESS
+                };
+                ui.label(
+                    RichText::new(&notice.text)
+                        .size(theme::fonts::SMALL)
+                        .color(color),
+                );
                 return;
             }
             let text = match &state.status {
@@ -125,10 +135,15 @@ fn status_bar(ui: &mut Ui, state: &AppState) {
 // ---------------------------------------------------------------------------
 
 fn input_panel(ui: &mut Ui, state: &mut AppState, actions: &mut Vec<UiAction>) {
+    mode_tabs(ui, state, actions);
+    ui.add_space(sizes::SECTION_GAP);
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            platforms_section(ui, state);
+            match state.input.mode {
+                ContentMode::Stream => platforms_section(ui, state),
+                ContentMode::Video => video_idea_section(ui, state),
+            }
             ui.add_space(sizes::SECTION_GAP);
             game_section(ui, state, actions);
             ui.add_space(sizes::SECTION_GAP);
@@ -142,6 +157,51 @@ fn input_panel(ui: &mut Ui, state: &mut AppState, actions: &mut Vec<UiAction>) {
             ui.add_space(sizes::SECTION_GAP + 4.0);
             generate_button(ui, state, actions);
         });
+}
+
+/// Вкладки режима: «Стрим» (прямой эфир) / «Видео» (готовый ролик).
+fn mode_tabs(ui: &mut Ui, state: &AppState, actions: &mut Vec<UiAction>) {
+    ui.columns(2, |cols| {
+        for (col, mode) in cols.iter_mut().zip(ContentMode::ALL) {
+            let selected = state.input.mode == mode;
+            let icon = match mode {
+                ContentMode::Stream => "📡",
+                ContentMode::Video => "🎬",
+            };
+            let label = format!("{icon} {}", mode.label());
+            let button = theme::mode_tab(&label, selected)
+                .min_size(Vec2::new(col.available_width(), sizes::MODE_TAB_HEIGHT));
+            if col.add(button).clicked() && !selected {
+                actions.push(UiAction::SetMode(mode));
+            }
+        }
+    });
+    ui.add_space(4.0);
+    ui.label(theme::faint(match state.input.mode {
+        ContentMode::Stream => "Прямой эфир: названия, описание и теги для трансляции",
+        ContentMode::Video => {
+            "Готовый ролик: Gemini докрутит название, описание с таймкодами, теги и превью"
+        }
+    }));
+}
+
+/// Режим «Видео»: главное поле — черновик названия / идея ролика.
+fn video_idea_section(ui: &mut Ui, state: &mut AppState) {
+    ui.label(theme::section_title("Примерное название / идея видео"));
+    ui.add(
+        TextEdit::multiline(&mut state.input.video_idea)
+            .hint_text("Например: Взял Predator за 3 дня соло — что реально помогло")
+            .desired_rows(sizes::VIDEO_IDEA_ROWS)
+            .desired_width(f32::INFINITY),
+    );
+    if state.input.video_idea.trim().is_empty() {
+        ui.label(
+            RichText::new("Главное поле: из черновика Gemini сделает 5 сильных названий")
+                .size(theme::fonts::SMALL)
+                .color(colors::WARNING),
+        );
+    }
+    ui.label(theme::faint("Ролик для YouTube · превью 16:9"));
 }
 
 fn platforms_section(ui: &mut Ui, state: &mut AppState) {
@@ -167,7 +227,12 @@ fn platforms_section(ui: &mut Ui, state: &mut AppState) {
 }
 
 fn game_section(ui: &mut Ui, state: &mut AppState, actions: &mut Vec<UiAction>) {
-    ui.label(theme::section_title("Игра"));
+    ui.horizontal(|ui| {
+        ui.label(theme::section_title("Игра"));
+        if state.input.mode == ContentMode::Video {
+            ui.label(theme::faint("необязательно"));
+        }
+    });
 
     // Поле ввода + «Сохранить в Мои игры».
     let game_empty = state.input.game.trim().is_empty();
@@ -348,7 +413,7 @@ fn same_game(a: &str, b: &str) -> bool {
 fn content_type_section(ui: &mut Ui, state: &mut AppState) {
     ui.label(theme::section_title("Тип контента"));
     ui.horizontal_wrapped(|ui| {
-        for t in CONTENT_TYPES {
+        for t in state.input.mode.content_types() {
             let selected = state.input.content_type == *t;
             if ui.add(theme::small_toggle(t, selected)).clicked() {
                 state.input.content_type = t.to_string();
@@ -363,13 +428,23 @@ fn content_type_section(ui: &mut Ui, state: &mut AppState) {
 }
 
 fn details_section(ui: &mut Ui, state: &mut AppState) {
+    let (title, hint) = match state.input.mode {
+        ContentMode::Stream => (
+            "Детали стрима",
+            "Цель стрима, режим, ранг, ивенты, розыгрыши, гости, новый сезон…",
+        ),
+        ContentMode::Video => (
+            "Детали видео",
+            "Длительность, ключевые моменты, что происходило на монтаже, фишки…",
+        ),
+    };
     ui.horizontal(|ui| {
-        ui.label(theme::section_title("Детали стрима"));
+        ui.label(theme::section_title(title));
         ui.label(theme::faint("необязательно"));
     });
     ui.add(
         TextEdit::multiline(&mut state.input.details)
-            .hint_text("Цель стрима, режим, ранг, ивенты, розыгрыши, гости, новый сезон…")
+            .hint_text(hint)
             .desired_rows(sizes::DETAILS_ROWS)
             .desired_width(f32::INFINITY),
     );
@@ -390,7 +465,11 @@ fn description_extras_section(ui: &mut Ui, state: &mut AppState, actions: &mut V
     ui.horizontal_wrapped(|ui| {
         for (key, label) in &filled {
             let on = state.config.links.is_enabled(key);
-            let text = if on { format!("✔ {label}") } else { label.to_string() };
+            let text = if on {
+                format!("✔ {label}")
+            } else {
+                label.to_string()
+            };
             if ui
                 .add(theme::small_toggle(&text, on))
                 .on_hover_text(state.config.links.url(key))
@@ -401,7 +480,11 @@ fn description_extras_section(ui: &mut Ui, state: &mut AppState, actions: &mut V
             }
         }
         let on = state.config.include_schedule;
-        let text = if on { "✔ Расписание" } else { "Расписание" };
+        let text = if on {
+            "✔ Расписание"
+        } else {
+            "Расписание"
+        };
         if ui
             .add(theme::small_toggle(text, on))
             .on_hover_text(if state.config.schedule.trim().is_empty() {
@@ -445,16 +528,22 @@ fn language_section(ui: &mut Ui, state: &mut AppState, actions: &mut Vec<UiActio
 fn generate_button(ui: &mut Ui, state: &AppState, actions: &mut Vec<UiAction>) {
     let loading = state.is_loading();
     let enabled = state.input.is_ready() && !loading;
-    let label = if loading { "Генерирую…" } else { "✨ Сгенерировать" };
-    let button = theme::primary_button(label)
-        .min_size(Vec2::new(ui.available_width(), sizes::PRIMARY_BUTTON_HEIGHT));
+    let label = if loading {
+        "Генерирую…"
+    } else {
+        "✨ Сгенерировать"
+    };
+    let button = theme::primary_button(label).min_size(Vec2::new(
+        ui.available_width(),
+        sizes::PRIMARY_BUTTON_HEIGHT,
+    ));
 
     let resp = ui
         .add_enabled(enabled, button)
         .on_disabled_hover_text(if loading {
             "Генерация уже идёт"
         } else {
-            "Выберите платформу и укажите игру"
+            state.input.not_ready_hint()
         });
     if resp.clicked() {
         actions.push(UiAction::Generate);
@@ -568,10 +657,15 @@ fn error_card(ui: &mut Ui, state: &mut AppState, err: &ErrorView, actions: &mut 
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if err.offer_settings && ui.add(theme::secondary_button("⚙ Открыть настройки")).clicked() {
+            if err.offer_settings
+                && ui
+                    .add(theme::secondary_button("⚙ Открыть настройки"))
+                    .clicked()
+            {
                 actions.push(UiAction::OpenSettings);
             }
-            if state.input.is_ready() && ui.add(theme::secondary_button("🔄 Повторить")).clicked() {
+            if state.input.is_ready() && ui.add(theme::secondary_button("🔄 Повторить")).clicked()
+            {
                 actions.push(UiAction::Generate);
             }
             if err.message.contains("aistudio") || err.hint.contains("aistudio") {
@@ -586,6 +680,9 @@ fn results_view(ui: &mut Ui, state: &mut AppState, actions: &mut Vec<UiAction>) 
         result,
         active_tab,
         copied,
+        previews,
+        config,
+        available_image_models,
         ..
     } = state;
     let Some(result) = result.as_mut() else {
@@ -610,7 +707,10 @@ fn results_view(ui: &mut Ui, state: &mut AppState, actions: &mut Vec<UiAction>) 
                 let color = Platform::from_label(&pc.platform)
                     .map(theme::platform_color)
                     .unwrap_or(colors::ACCENT);
-                if ui.add(theme::chip(&pc.platform, i == current, color)).clicked() {
+                if ui
+                    .add(theme::chip(&pc.platform, i == current, color))
+                    .clicked()
+                {
                     clicked_tab = Some(i);
                 }
             }
@@ -625,7 +725,9 @@ fn results_view(ui: &mut Ui, state: &mut AppState, actions: &mut Vec<UiAction>) 
     }
     ui.add_space(6.0);
 
-    let pc = &mut result.platforms[*active_tab];
+    let tab = *active_tab;
+    let pc = &mut result.platforms[tab];
+    let preview = previews.get(tab);
     ScrollArea::vertical()
         .id_salt(("results_scroll", *active_tab))
         .auto_shrink([false, false])
@@ -636,7 +738,11 @@ fn results_view(ui: &mut Ui, state: &mut AppState, actions: &mut Vec<UiAction>) 
             ui.add_space(sizes::SECTION_GAP);
             tags_card(ui, pc, copied, actions);
             ui.add_space(sizes::SECTION_GAP);
-            thumbnail_card(ui, pc, copied, actions);
+            let models = ImageModelChoice {
+                selected: &mut config.image_model,
+                fetched: available_image_models,
+            };
+            preview_card(ui, tab, pc, preview, models, copied, actions);
             ui.add_space(sizes::SECTION_GAP);
         });
 }
@@ -647,9 +753,20 @@ fn titles_card(ui: &mut Ui, pc: &PlatformContent, copied: &Copied, actions: &mut
     theme::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         let all = pc.titles.join("\n");
-        card_header(ui, "Названия", &format!("{} вариантов", pc.titles.len()), |ui| {
-            copy_button(ui, copied, &format!("{}:titles", pc.platform), &all, actions);
-        });
+        card_header(
+            ui,
+            "Названия",
+            &format!("{} вариантов", pc.titles.len()),
+            |ui| {
+                copy_button(
+                    ui,
+                    copied,
+                    &format!("{}:titles", pc.platform),
+                    &all,
+                    actions,
+                );
+            },
+        );
         ui.add_space(4.0);
         for (i, title) in pc.titles.iter().enumerate() {
             egui::Frame::new()
@@ -692,9 +809,14 @@ fn description_card(
         ui.set_width(ui.available_width());
         let id = format!("{}:description", pc.platform);
         let text = pc.description.clone();
-        card_header(ui, "Описание", "можно отредактировать перед копированием", |ui| {
-            copy_button(ui, copied, &id, &text, actions);
-        });
+        card_header(
+            ui,
+            "Описание",
+            "можно отредактировать перед копированием",
+            |ui| {
+                copy_button(ui, copied, &id, &text, actions);
+            },
+        );
         ui.add(
             TextEdit::multiline(&mut pc.description)
                 .desired_rows(6)
@@ -765,31 +887,186 @@ fn tag_line(
         });
 }
 
-fn thumbnail_card(
+/// Выбор модели Nano Banana в блоке превью (сохраняется в config.json).
+struct ImageModelChoice<'a> {
+    selected: &'a mut String,
+    fetched: &'a [String],
+}
+
+/// Блок «Превью (Nano Banana)»: промт, модель, генерация картинки строго по кнопке.
+fn preview_card(
     ui: &mut Ui,
+    tab: usize,
     pc: &mut PlatformContent,
+    preview: Option<&PreviewState>,
+    models: ImageModelChoice<'_>,
     copied: &Copied,
     actions: &mut Vec<UiAction>,
 ) {
+    let aspect = Platform::from_label(&pc.platform)
+        .map(Platform::aspect_ratio)
+        .unwrap_or("16:9");
+    let loading = preview.is_some_and(PreviewState::is_loading);
+    let image = preview.and_then(|p| p.image.as_ref());
+
     theme::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         let id = format!("{}:thumb", pc.platform);
         let text = pc.thumbnail_prompt.clone();
-        card_header(ui, "Промт для превью", "EN · Midjourney / Flux / Imagen", |ui| {
-            copy_button(ui, copied, &id, &text, actions);
-        });
+        card_header(
+            ui,
+            "🍌 Превью (Nano Banana)",
+            "картинка рисуется только по кнопке",
+            |ui| {
+                copy_button(ui, copied, &id, &text, actions);
+            },
+        );
+
+        ui.label(theme::field_label(
+            "Промт (EN) — можно поправить перед генерацией",
+        ));
         ui.add(
             TextEdit::multiline(&mut pc.thumbnail_prompt)
                 .font(egui::TextStyle::Monospace)
                 .desired_rows(4)
                 .desired_width(f32::INFINITY),
         );
+        ui.add_space(6.0);
+
+        // Модель Nano Banana.
+        ui.horizontal(|ui| {
+            ui.label(theme::field_label("Модель:"));
+            image_model_combo(ui, models, actions);
+        });
+        ui.add_space(6.0);
+
+        // Кнопка генерации / индикатор загрузки.
+        if loading {
+            let secs = match preview.map(|p| &p.status) {
+                Some(PreviewStatus::Loading { started }) => started.elapsed().as_secs_f32(),
+                _ => 0.0,
+            };
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(20.0).color(colors::ACCENT));
+                ui.label(theme::dim(format!(
+                    "Nano Banana рисует превью {aspect}… {secs:.0} с"
+                )));
+            });
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        } else if image.is_none() {
+            let enabled = !pc.thumbnail_prompt.trim().is_empty();
+            let button = theme::primary_button("🎨 Сгенерировать превью (Nano Banana)")
+                .min_size(Vec2::new(0.0, sizes::BUTTON_HEIGHT + 4.0));
+            if ui
+                .add_enabled(enabled, button)
+                .on_disabled_hover_text("Промт пустой")
+                .clicked()
+            {
+                actions.push(UiAction::GeneratePreview { tab });
+            }
+        }
+        ui.label(theme::faint(format!(
+            "Формат {aspect}. Каждая генерация расходует лимит или бюджет Gemini API."
+        )));
+
+        // Ошибка генерации картинки.
+        if let Some(PreviewStatus::Error(err)) = preview.map(|p| &p.status) {
+            ui.add_space(6.0);
+            theme::error_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(format!("⚠ {}", err.title))
+                        .family(theme::semibold())
+                        .color(colors::ERROR),
+                );
+                ui.add(egui::Label::new(RichText::new(&err.message).color(colors::TEXT)).wrap());
+                if !err.hint.is_empty() {
+                    ui.add(egui::Label::new(theme::dim(&err.hint)).wrap());
+                }
+                if err.offer_settings
+                    && ui
+                        .add(theme::secondary_button("⚙ Открыть настройки"))
+                        .clicked()
+                {
+                    actions.push(UiAction::OpenSettings);
+                }
+            });
+        }
+
+        // Готовая картинка + действия.
+        if let Some(img) = image {
+            ui.add_space(8.0);
+            theme::preview_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    ui.add(
+                        egui::Image::from_texture(&img.texture)
+                            .max_width(ui.available_width())
+                            .max_height(sizes::PREVIEW_MAX_HEIGHT)
+                            .corner_radius(sizes::RADIUS),
+                    );
+                });
+            });
+            ui.label(theme::faint(format!(
+                "{}×{} · {} · {}",
+                img.width, img.height, img.mime, img.model
+            )));
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(theme::secondary_button("💾 Сохранить превью"))
+                    .clicked()
+                {
+                    actions.push(UiAction::SavePreview { tab });
+                }
+                let copied_now = is_copied(copied, &format!("{tab}:preview"));
+                if ui.add(theme::copy_button(copied_now)).clicked() {
+                    actions.push(UiAction::CopyPreview { tab });
+                }
+                let regen = ui
+                    .add_enabled(!loading, theme::secondary_button("🔄 Перегенерировать"))
+                    .on_hover_text("Нарисовать новую картинку по текущему промту");
+                if regen.clicked() {
+                    actions.push(UiAction::GeneratePreview { tab });
+                }
+            });
+        }
     });
 }
 
-// ---------------------------------------------------------------------------
-// Общие маленькие компоненты
-// ---------------------------------------------------------------------------
+fn image_model_combo(ui: &mut Ui, models: ImageModelChoice<'_>, actions: &mut Vec<UiAction>) {
+    let ImageModelChoice { selected, fetched } = models;
+    let before = selected.clone();
+    let mut options: Vec<String> = IMAGE_MODEL_PRESETS
+        .iter()
+        .map(|(id, _)| id.to_string())
+        .collect();
+    for m in fetched {
+        if !options.contains(m) {
+            options.push(m.clone());
+        }
+    }
+    if !selected.is_empty() && !options.contains(selected) {
+        options.insert(0, selected.clone());
+    }
+    ComboBox::from_id_salt("image_model_combo")
+        .selected_text(selected.clone())
+        .width(sizes::IMAGE_MODEL_COMBO_WIDTH)
+        .show_ui(ui, |ui| {
+            for m in options {
+                let label = match image_model_note(&m) {
+                    Some(note) => format!("{m} — {note}"),
+                    None => m.clone(),
+                };
+                ui.selectable_value(selected, m, label);
+            }
+        });
+    if *selected != before {
+        actions.push(UiAction::PersistConfig);
+    }
+    if let Some(note) = image_model_note(selected) {
+        ui.label(theme::faint(note));
+    }
+}
 
 fn card_header(ui: &mut Ui, title: &str, subtitle: &str, add_right: impl FnOnce(&mut Ui)) {
     Sides::new().show(
@@ -804,11 +1081,15 @@ fn card_header(ui: &mut Ui, title: &str, subtitle: &str, add_right: impl FnOnce(
     );
 }
 
-fn copy_button(ui: &mut Ui, copied: &Copied, id: &str, text: &str, actions: &mut Vec<UiAction>) {
-    let is_copied = copied.as_ref().is_some_and(|(cid, at)| {
+fn is_copied(copied: &Copied, id: &str) -> bool {
+    copied.as_ref().is_some_and(|(cid, at)| {
         cid == id && at.elapsed().as_secs_f32() < sizes::COPIED_FEEDBACK_SECS
-    });
-    let button = theme::copy_button(is_copied).min_size(Vec2::new(sizes::COPY_BUTTON_WIDTH, 0.0));
+    })
+}
+
+fn copy_button(ui: &mut Ui, copied: &Copied, id: &str, text: &str, actions: &mut Vec<UiAction>) {
+    let button = theme::copy_button(is_copied(copied, id))
+        .min_size(Vec2::new(sizes::COPY_BUTTON_WIDTH, 0.0));
     if ui.add_enabled(!text.trim().is_empty(), button).clicked() {
         actions.push(UiAction::Copy {
             id: id.to_string(),
@@ -826,6 +1107,7 @@ fn settings_modal(ctx: &egui::Context, state: &mut AppState, actions: &mut Vec<U
         settings_draft,
         show_api_key,
         available_models,
+        available_image_models,
         models_loading,
         models_error,
         config_path,
@@ -910,10 +1192,34 @@ fn settings_modal(ctx: &egui::Context, state: &mut AppState, actions: &mut Vec<U
                         );
                     } else if !available_models.is_empty() {
                         ui.label(theme::faint(format!(
-                            "Доступно моделей для вашего ключа: {}",
-                            available_models.len()
+                            "Доступно моделей для вашего ключа: {} текстовых, {} Nano Banana",
+                            available_models.len(),
+                            available_image_models.len()
                         )));
                     }
+
+                    // --- Модель картинок ---
+                    ui.add_space(8.0);
+                    ui.label(theme::field_label("Модель картинок превью (Nano Banana)"));
+                    let mut image_actions = Vec::new();
+                    ui.horizontal(|ui| {
+                        image_model_combo(
+                            ui,
+                            ImageModelChoice {
+                                selected: &mut draft.image_model,
+                                fetched: available_image_models,
+                            },
+                            &mut image_actions,
+                        );
+                    });
+                    ui.add(
+                        TextEdit::singleline(&mut draft.image_model)
+                            .hint_text("или впишите ID модели вручную, например gemini-nano-banana-2.1")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.label(theme::faint(
+                        "Картинка рисуется только кнопкой в блоке «Превью» — основная генерация её не тратит.",
+                    ));
 
                     ui.add_space(sizes::SECTION_GAP);
                     ui.separator();

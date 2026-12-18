@@ -118,6 +118,33 @@ pub fn youtube_tags_length(items: &[String]) -> usize {
     tags + items.len().saturating_sub(1)
 }
 
+/// Режим генерации: прямой эфир или уже смонтированный ролик.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ContentMode {
+    #[default]
+    Stream,
+    Video,
+}
+
+impl ContentMode {
+    pub const ALL: [ContentMode; 2] = [ContentMode::Stream, ContentMode::Video];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ContentMode::Stream => "Стрим",
+            ContentMode::Video => "Видео",
+        }
+    }
+
+    /// Пресеты «Тип контента» для режима.
+    pub fn content_types(self) -> &'static [&'static str] {
+        match self {
+            ContentMode::Stream => CONTENT_TYPES,
+            ContentMode::Video => VIDEO_CONTENT_TYPES,
+        }
+    }
+}
+
 /// Стартовый набор для списка «Мои игры» (пользователь может его менять).
 pub const GAME_PRESETS: &[&str] = &[
     "Apex Legends",
@@ -141,6 +168,17 @@ pub const CONTENT_TYPES: &[&str] = &[
     "Турнир / кастомки",
     "Новый сезон / обновление",
     "Общение с чатом",
+];
+
+/// Типы контента для режима «Видео».
+pub const VIDEO_CONTENT_TYPES: &[&str] = &[
+    "Челлендж",
+    "Гайд / Разбор",
+    "Нарезка моментов",
+    "Прохождение",
+    "Обзор",
+    "Летсплей",
+    "Турнир",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -174,8 +212,11 @@ impl OutputLanguage {
 
 #[derive(Debug, Clone, Default)]
 pub struct StreamInput {
+    pub mode: ContentMode,
     pub platforms: Vec<Platform>,
     pub game: String,
+    /// Режим «Видео»: черновик названия / идея ролика.
+    pub video_idea: String,
     pub content_type: String,
     pub details: String,
 }
@@ -192,8 +233,27 @@ impl StreamInput {
         }
     }
 
+    /// Готов ли ввод к генерации: стрим — платформа и игра, видео — идея ролика.
     pub fn is_ready(&self) -> bool {
-        !self.platforms.is_empty() && !self.game.trim().is_empty()
+        match self.mode {
+            ContentMode::Stream => !self.platforms.is_empty() && !self.game.trim().is_empty(),
+            ContentMode::Video => !self.video_idea.trim().is_empty(),
+        }
+    }
+
+    /// Для каких площадок генерировать: видео — всегда ролик для YouTube.
+    pub fn target_platforms(&self) -> Vec<Platform> {
+        match self.mode {
+            ContentMode::Stream => self.platforms.clone(),
+            ContentMode::Video => vec![Platform::YouTube],
+        }
+    }
+
+    pub fn not_ready_hint(&self) -> &'static str {
+        match self.mode {
+            ContentMode::Stream => "Выберите платформу и укажите игру",
+            ContentMode::Video => "Впишите примерное название или идею видео",
+        }
     }
 }
 
@@ -253,7 +313,7 @@ impl PlatformContent {
         out.push_str(&self.tags.comma_line);
         out.push('\n');
         out.push_str(&self.tags.hashtag_line);
-        out.push_str("\n\nПРОМТ ДЛЯ ПРЕВЬЮ\n");
+        out.push_str("\n\nПРОМТ ДЛЯ ПРЕВЬЮ (NANO BANANA)\n");
         out.push_str(&self.thumbnail_prompt);
         out.push('\n');
         out
@@ -282,6 +342,51 @@ pub enum Status {
     Error(ErrorView),
 }
 
+/// Готовая картинка превью от Nano Banana.
+pub struct PreviewImage {
+    /// Файл как его вернул Gemini (PNG или JPEG) — сохраняется без пережатия.
+    pub bytes: Vec<u8>,
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    /// Пиксели RGBA — для копирования картинки в буфер обмена.
+    pub rgba: Vec<u8>,
+    /// Текстура для показа в окне.
+    pub texture: egui::TextureHandle,
+    pub model: String,
+}
+
+pub enum PreviewStatus {
+    Idle,
+    Loading { started: Instant },
+    Error(ErrorView),
+}
+
+/// Состояние блока «Превью (Nano Banana)» для одной вкладки результата.
+pub struct PreviewState {
+    pub status: PreviewStatus,
+    pub image: Option<PreviewImage>,
+}
+
+impl PreviewState {
+    pub fn new() -> Self {
+        Self {
+            status: PreviewStatus::Idle,
+            image: None,
+        }
+    }
+
+    pub fn is_loading(&self) -> bool {
+        matches!(self.status, PreviewStatus::Loading { .. })
+    }
+}
+
+impl Default for PreviewState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Короткое уведомление внизу окна («Настройки сохранены» и т.п.).
 #[derive(Debug, Clone)]
 pub struct Notice {
@@ -300,6 +405,8 @@ pub struct AppState {
     pub status: Status,
     pub result: Option<GenerationResult>,
     pub active_tab: usize,
+    /// Блоки «Превью (Nano Banana)» — по одному на вкладку результата.
+    pub previews: Vec<PreviewState>,
 
     /// Черновик списка «Мои игры»: `Some`, пока включён режим редактирования.
     pub games_editor: Option<Vec<String>>,
@@ -308,6 +415,7 @@ pub struct AppState {
     pub settings_draft: Option<AppConfig>,
     pub show_api_key: bool,
     pub available_models: Vec<String>,
+    pub available_image_models: Vec<String>,
     pub models_loading: bool,
     pub models_error: Option<String>,
 
@@ -319,17 +427,15 @@ pub struct AppState {
 impl AppState {
     pub fn new(config: AppConfig, config_path: String) -> Self {
         let input = StreamInput {
+            mode: config.mode,
             platforms: if config.selected_platforms.is_empty() {
                 vec![Platform::YouTube]
             } else {
                 config.selected_platforms.clone()
             },
             game: config.recent_games.first().cloned().unwrap_or_default(),
-            content_type: if config.last_content_type.is_empty() {
-                CONTENT_TYPES[0].to_string()
-            } else {
-                config.last_content_type.clone()
-            },
+            video_idea: String::new(),
+            content_type: config.last_content_type_for(config.mode),
             details: String::new(),
         };
         Self {
@@ -339,10 +445,12 @@ impl AppState {
             status: Status::Idle,
             result: None,
             active_tab: 0,
+            previews: Vec::new(),
             games_editor: None,
             settings_draft: None,
             show_api_key: false,
             available_models: Vec::new(),
+            available_image_models: Vec::new(),
             models_loading: false,
             models_error: None,
             copied: None,
@@ -364,7 +472,10 @@ impl AppState {
 #[derive(Debug, Clone)]
 pub enum UiAction {
     Generate,
-    Copy { id: String, text: String },
+    Copy {
+        id: String,
+        text: String,
+    },
     OpenSettings,
     SaveSettings,
     CancelSettings,
@@ -376,4 +487,18 @@ pub enum UiAction {
     SaveGamesList,
     /// Сохранить настройки на диск (например, после смены языка).
     PersistConfig,
+    /// Переключить режим «Стрим» / «Видео».
+    SetMode(ContentMode),
+    /// Нарисовать (или перерисовать) превью Nano Banana для вкладки результата.
+    GeneratePreview {
+        tab: usize,
+    },
+    /// Сохранить картинку превью в файл (диалог выбора файла).
+    SavePreview {
+        tab: usize,
+    },
+    /// Скопировать картинку превью в буфер обмена.
+    CopyPreview {
+        tab: usize,
+    },
 }

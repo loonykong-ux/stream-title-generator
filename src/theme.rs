@@ -83,6 +83,10 @@ pub mod sizes {
     pub const COPY_BUTTON_WIDTH: f32 = 128.0;
 
     pub const DETAILS_ROWS: usize = 4;
+    pub const VIDEO_IDEA_ROWS: usize = 2;
+    pub const MODE_TAB_HEIGHT: f32 = 40.0;
+    pub const PREVIEW_MAX_HEIGHT: f32 = 460.0;
+    pub const IMAGE_MODEL_COMBO_WIDTH: f32 = 300.0;
     pub const COPIED_FEEDBACK_SECS: f32 = 1.6;
     pub const NOTICE_SECS: f32 = 3.0;
 }
@@ -297,6 +301,15 @@ pub fn error_frame() -> Frame {
         .inner_margin(Margin::same(sizes::CARD_PADDING))
 }
 
+/// Подложка под картинку превью.
+pub fn preview_frame() -> Frame {
+    Frame::new()
+        .fill(colors::INPUT_BG)
+        .stroke(Stroke::new(1.0, colors::CARD_BORDER))
+        .corner_radius(CornerRadius::same(sizes::RADIUS + 2))
+        .inner_margin(Margin::same(8))
+}
+
 /// Рамка редактора списка «Мои игры».
 pub fn editor_frame() -> Frame {
     Frame::new()
@@ -339,7 +352,9 @@ pub fn section_title(text: &str) -> RichText {
 }
 
 pub fn field_label(text: &str) -> RichText {
-    RichText::new(text).size(fonts::SMALL).color(colors::TEXT_DIM)
+    RichText::new(text)
+        .size(fonts::SMALL)
+        .color(colors::TEXT_DIM)
 }
 
 pub fn dim(text: impl Into<String>) -> RichText {
@@ -347,7 +362,9 @@ pub fn dim(text: impl Into<String>) -> RichText {
 }
 
 pub fn faint(text: impl Into<String>) -> RichText {
-    RichText::new(text).size(fonts::SMALL).color(colors::TEXT_FAINT)
+    RichText::new(text)
+        .size(fonts::SMALL)
+        .color(colors::TEXT_FAINT)
 }
 
 // ---------------------------------------------------------------------------
@@ -415,6 +432,28 @@ pub fn chip(text: &str, selected: bool, accent: Color32) -> Button<'static> {
         .corner_radius(CornerRadius::same(sizes::CHIP_RADIUS))
 }
 
+/// Большая вкладка режима («📡 Стрим» / «🎬 Видео») вверху левой панели.
+pub fn mode_tab(text: &str, selected: bool) -> Button<'static> {
+    let (fill, stroke, color) = if selected {
+        (colors::ACCENT, Stroke::NONE, Color32::WHITE)
+    } else {
+        (
+            colors::WIDGET,
+            Stroke::new(1.0, colors::CARD_BORDER),
+            colors::TEXT_DIM,
+        )
+    };
+    Button::new(
+        RichText::new(text.to_string())
+            .family(semibold())
+            .size(fonts::BUTTON + 1.0)
+            .color(color),
+    )
+    .fill(fill)
+    .stroke(stroke)
+    .corner_radius(CornerRadius::same(sizes::RADIUS + 2))
+}
+
 /// Компактный переключатель (тип контента и другие длинные списки).
 pub fn small_toggle(text: &str, selected: bool) -> Button<'static> {
     let (fill, stroke, color) = if selected {
@@ -430,10 +469,14 @@ pub fn small_toggle(text: &str, selected: bool) -> Button<'static> {
             colors::TEXT_DIM,
         )
     };
-    Button::new(RichText::new(text.to_string()).size(fonts::SMALL + 0.5).color(color))
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(sizes::CHIP_RADIUS))
+    Button::new(
+        RichText::new(text.to_string())
+            .size(fonts::SMALL + 0.5)
+            .color(color),
+    )
+    .fill(fill)
+    .stroke(stroke)
+    .corner_radius(CornerRadius::same(sizes::CHIP_RADIUS))
 }
 
 /// Кнопка без рамки, похожая на ссылку («✏ Изменить»).
@@ -448,9 +491,13 @@ pub fn text_button(text: &str) -> Button<'static> {
 
 /// Квадратная кнопка с иконкой (▲ ▼ 🗑 в редакторе списка).
 pub fn icon_button(icon: &str, size: f32) -> Button<'static> {
-    Button::new(RichText::new(icon.to_string()).size(fonts::SMALL + 1.0).color(colors::TEXT_DIM))
-        .min_size(Vec2::new(size, size))
-        .corner_radius(CornerRadius::same(sizes::RADIUS))
+    Button::new(
+        RichText::new(icon.to_string())
+            .size(fonts::SMALL + 1.0)
+            .color(colors::TEXT_DIM),
+    )
+    .min_size(Vec2::new(size, size))
+    .corner_radius(CornerRadius::same(sizes::RADIUS))
 }
 
 /// Маленький чип недавней игры.
@@ -496,15 +543,30 @@ pub fn window_icon() -> egui::IconData {
 
             // Белый треугольник «play».
             let (ax, ay, bx, by, cx, cy) = (24.0, 18.0, 24.0, 46.0, 47.0, 32.0);
-            let edge = |x1: f32, y1: f32, x2: f32, y2: f32| (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1);
-            let (e1, e2, e3) = (edge(ax, ay, bx, by), edge(bx, by, cx, cy), edge(cx, cy, ax, ay));
-            let inside = (e1 <= 0.0 && e2 <= 0.0 && e3 <= 0.0) || (e1 >= 0.0 && e2 >= 0.0 && e3 >= 0.0);
+            let edge =
+                |x1: f32, y1: f32, x2: f32, y2: f32| (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1);
+            let (e1, e2, e3) = (
+                edge(ax, ay, bx, by),
+                edge(bx, by, cx, cy),
+                edge(cx, cy, ax, ay),
+            );
+            let inside =
+                (e1 <= 0.0 && e2 <= 0.0 && e3 <= 0.0) || (e1 >= 0.0 && e2 >= 0.0 && e3 >= 0.0);
             if inside {
                 col = [255.0, 255.0, 255.0];
             }
 
-            rgba.extend_from_slice(&[col[0] as u8, col[1] as u8, col[2] as u8, (alpha * 255.0) as u8]);
+            rgba.extend_from_slice(&[
+                col[0] as u8,
+                col[1] as u8,
+                col[2] as u8,
+                (alpha * 255.0) as u8,
+            ]);
         }
     }
-    egui::IconData { rgba, width: N, height: N }
+    egui::IconData {
+        rgba,
+        width: N,
+        height: N,
+    }
 }

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::models::{GAME_PRESETS, OutputLanguage, Platform};
+use crate::models::{ContentMode, GAME_PRESETS, OutputLanguage, Platform};
 
 const APP_DIR: &str = "StreamTitleGenerator";
 const FILE_NAME: &str = "config.json";
@@ -38,6 +38,35 @@ pub const LINK_FIELDS: [(&str, &str, &str); 7] = [
     ("discord", "Discord", "https://discord.gg/код"),
     ("donate", "Донаты", "Boosty / DonationAlerts / …"),
 ];
+
+/// Модель Nano Banana по умолчанию: основная быстрая модель генерации изображений Gemini.
+pub const DEFAULT_IMAGE_MODEL: &str = "gemini-nano-banana-2.1";
+
+/// Модели Nano Banana для выпадающего списка (id, подсказка). Любой другой id можно вписать вручную.
+pub const IMAGE_MODEL_PRESETS: &[(&str, &str)] = &[
+    (
+        "gemini-nano-banana-2.1",
+        "Nano Banana 2.1 — основная, быстрая",
+    ),
+    (
+        "gemini-3.1-flash-lite-image",
+        "Nano Banana 2 Lite — самая быстрая и дешёвая",
+    ),
+    (
+        "gemini-nano-banana-3",
+        "Nano Banana 3 — новейшая, только платный тариф",
+    ),
+    ("gemini-3.1-flash-image", "Nano Banana 2"),
+    ("gemini-3-pro-image", "Nano Banana Pro — максимум качества"),
+    ("gemini-2.5-flash-image", "Nano Banana — первая версия"),
+];
+
+pub fn image_model_note(id: &str) -> Option<&'static str> {
+    IMAGE_MODEL_PRESETS
+        .iter()
+        .find(|(m, _)| *m == id)
+        .map(|(_, note)| *note)
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -111,6 +140,10 @@ impl SocialLinks {
 pub struct AppConfig {
     pub api_key: String,
     pub model: String,
+    /// Модель Nano Banana для картинки превью.
+    pub image_model: String,
+    /// Последний выбранный режим: «Стрим» или «Видео».
+    pub mode: ContentMode,
     pub language: OutputLanguage,
     pub channel_name: String,
     pub links: SocialLinks,
@@ -122,6 +155,7 @@ pub struct AppConfig {
     pub saved_games: Vec<String>,
     pub selected_platforms: Vec<Platform>,
     pub last_content_type: String,
+    pub last_video_content_type: String,
 }
 
 impl Default for AppConfig {
@@ -129,6 +163,8 @@ impl Default for AppConfig {
         Self {
             api_key: String::new(),
             model: DEFAULT_MODEL.to_string(),
+            image_model: DEFAULT_IMAGE_MODEL.to_string(),
+            mode: ContentMode::Stream,
             language: OutputLanguage::Russian,
             channel_name: String::new(),
             links: SocialLinks::default(),
@@ -138,6 +174,7 @@ impl Default for AppConfig {
             saved_games: GAME_PRESETS.iter().map(|g| g.to_string()).collect(),
             selected_platforms: vec![Platform::YouTube],
             last_content_type: String::new(),
+            last_video_content_type: String::new(),
         }
     }
 }
@@ -166,6 +203,9 @@ impl AppConfig {
         if cfg.model.trim().is_empty() {
             cfg.model = DEFAULT_MODEL.to_string();
         }
+        if cfg.image_model.trim().is_empty() {
+            cfg.image_model = DEFAULT_IMAGE_MODEL.to_string();
+        }
         cfg
     }
 
@@ -173,13 +213,35 @@ impl AppConfig {
     pub fn save(&self) -> Result<(), String> {
         let path = Self::path().ok_or("Не удалось определить папку настроек")?;
         if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir).map_err(|e| format!("Не удалось создать папку настроек: {e}"))?;
+            fs::create_dir_all(dir)
+                .map_err(|e| format!("Не удалось создать папку настроек: {e}"))?;
         }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         let tmp = path.with_extension("json.tmp");
         fs::write(&tmp, json).map_err(|e| format!("Не удалось записать настройки: {e}"))?;
         fs::rename(&tmp, &path).map_err(|e| format!("Не удалось сохранить настройки: {e}"))?;
         Ok(())
+    }
+
+    /// Последний тип контента для режима (или первый пресет).
+    pub fn last_content_type_for(&self, mode: ContentMode) -> String {
+        let last = match mode {
+            ContentMode::Stream => &self.last_content_type,
+            ContentMode::Video => &self.last_video_content_type,
+        };
+        if last.trim().is_empty() {
+            mode.content_types()[0].to_string()
+        } else {
+            last.clone()
+        }
+    }
+
+    pub fn set_last_content_type(&mut self, mode: ContentMode, value: &str) {
+        let value = value.trim().to_string();
+        match mode {
+            ContentMode::Stream => self.last_content_type = value,
+            ContentMode::Video => self.last_video_content_type = value,
+        }
     }
 
     /// Поднимает игру в начало истории (без дублей, без учёта регистра).
@@ -246,7 +308,10 @@ mod tests {
         assert_eq!(cfg.recent_games.len(), MAX_RECENT_GAMES);
         assert_eq!(cfg.recent_games[0], "game 19");
         assert_eq!(
-            cfg.recent_games.iter().filter(|g| g.to_lowercase() == "game 19").count(),
+            cfg.recent_games
+                .iter()
+                .filter(|g| g.to_lowercase() == "game 19")
+                .count(),
             1
         );
     }
@@ -284,12 +349,35 @@ mod tests {
         links.set_enabled("telegram", false);
         assert_eq!(
             links.filled(),
-            vec![("Instagram".to_string(), "https://instagram.com/x".to_string())]
+            vec![(
+                "Instagram".to_string(),
+                "https://instagram.com/x".to_string()
+            )]
         );
         links.set_enabled("telegram", true);
         assert_eq!(links.filled().len(), 2);
         // Пустое поле не попадает в описание даже с галочкой.
         assert!(links.is_enabled("discord") && !links.is_filled("discord"));
+    }
+
+    #[test]
+    fn modes_keep_their_own_content_type() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.last_content_type_for(ContentMode::Video), "Челлендж");
+        cfg.set_last_content_type(ContentMode::Video, " Обзор ");
+        cfg.set_last_content_type(ContentMode::Stream, "Казуальная игра");
+        assert_eq!(cfg.last_content_type_for(ContentMode::Video), "Обзор");
+        assert_eq!(
+            cfg.last_content_type_for(ContentMode::Stream),
+            "Казуальная игра"
+        );
+        let old: AppConfig = serde_json::from_str(r#"{"api_key":"k"}"#).unwrap();
+        assert_eq!(old.mode, ContentMode::Stream);
+        assert_eq!(old.image_model, DEFAULT_IMAGE_MODEL);
+        assert_eq!(
+            image_model_note("gemini-nano-banana-3").map(|n| n.contains("платный")),
+            Some(true)
+        );
     }
 
     #[test]
