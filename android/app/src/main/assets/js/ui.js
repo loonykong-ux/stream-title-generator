@@ -7,18 +7,22 @@
 //   data-change="…" data-arg="…"  — флажки и списки.
 
 import {
-  CONTENT_TYPES,
   LANGUAGES,
   LINK_FIELDS,
+  MODES,
   PLATFORMS,
   YOUTUBE_TAGS_LIMIT,
   charCount,
+  contentTypesFor,
+  isInputReady,
+  modeById,
   platformById,
   platformByLabel,
   sameGame,
+  targetPlatforms,
   youtubeTagsLength,
 } from './models.js';
-import { MODEL_PRESETS, isSavedGame, linkEnabled, linkFilled } from './config.js';
+import { IMAGE_MODEL_PRESETS, MODEL_PRESETS, imageModelNote, isSavedGame, linkEnabled, linkFilled } from './config.js';
 
 export const AI_STUDIO_URL = 'https://aistudio.google.com/apikey';
 export const COPIED_MS = 1600;
@@ -87,7 +91,40 @@ function bottomNav(s) {
 // ---------------------------------------------------------------------------
 
 function inputScreen(s) {
-  return platformsCard(s) + gameCard(s) + contentTypeCard(s) + detailsCard(s) + extrasCard(s) + languageCard(s);
+  const video = s.input.mode === 'video';
+  return (
+    modeTabs(s) +
+    (video ? videoIdeaCard(s) : platformsCard(s)) +
+    gameCard(s) +
+    contentTypeCard(s) +
+    detailsCard(s) +
+    extrasCard(s) +
+    languageCard(s)
+  );
+}
+
+/** Вкладки режима: «Стрим» (прямой эфир) / «Видео» (готовый ролик). */
+function modeTabs(s) {
+  const tabs = MODES.map(
+    (m) =>
+      `<button class="mode-tab ${s.input.mode === m.id ? 'on' : ''}" data-action="set-mode" data-arg="${m.id}">${m.icon} ${esc(m.label)}</button>`,
+  ).join('');
+  return `
+    <div class="mode-tabs">${tabs}</div>
+    <p class="faint mode-hint">${esc(modeById(s.input.mode).hint)}</p>`;
+}
+
+/** Режим «Видео»: главное поле — черновик названия / идея ролика. */
+function videoIdeaCard(s) {
+  const empty = !s.input.videoIdea.trim();
+  return `
+    <section class="card">
+      <h2 class="section-title">Примерное название / идея видео</h2>
+      <textarea data-input="video-idea" data-autogrow rows="2"
+        placeholder="Например: Взял Predator за 3 дня соло — что реально помогло">${esc(s.input.videoIdea)}</textarea>
+      <p class="warn-text" data-dyn="idea-hint" ${empty ? '' : 'hidden'}>Главное поле: из черновика Gemini сделает 5 сильных названий</p>
+      <p class="faint">Ролик для YouTube · превью 16:9</p>
+    </section>`;
 }
 
 function platformsCard(s) {
@@ -111,7 +148,7 @@ export function canSaveGame(s) {
 function gameCard(s) {
   return `
     <section class="card">
-      <h2 class="section-title">Игра</h2>
+      <div class="card-head"><h2 class="section-title">Игра</h2>${s.input.mode === 'video' ? '<span class="faint">необязательно</span>' : ''}</div>
       <div class="row">
         <input data-input="game" value="${esc(s.input.game)}" placeholder="Например: Apex Legends"
           autocomplete="off" enterkeyhint="done" />
@@ -182,7 +219,7 @@ function gamesEditor(s) {
 }
 
 function contentTypeCard(s) {
-  const chips = CONTENT_TYPES.map(
+  const chips = contentTypesFor(s.input.mode).map(
     (t) =>
       `<button class="chip small ${s.input.contentType === t ? 'on' : ''}" data-ct-chip="${esc(t)}" ` +
       `data-action="pick-content-type" data-arg="${esc(t)}">${esc(t)}</button>`,
@@ -197,11 +234,14 @@ function contentTypeCard(s) {
 }
 
 function detailsCard(s) {
+  const [title, hint] =
+    s.input.mode === 'video'
+      ? ['Детали видео', 'Длительность, ключевые моменты, что происходило на монтаже, фишки…']
+      : ['Детали стрима', 'Цель стрима, режим, ранг, ивенты, розыгрыши, гости, новый сезон…'];
   return `
     <section class="card">
-      <div class="card-head"><h2 class="section-title">Детали стрима</h2><span class="faint">необязательно</span></div>
-      <textarea data-input="details" data-autogrow rows="3"
-        placeholder="Цель стрима, режим, ранг, ивенты, розыгрыши, гости, новый сезон…">${esc(s.input.details)}</textarea>
+      <div class="card-head"><h2 class="section-title">${title}</h2><span class="faint">необязательно</span></div>
+      <textarea data-input="details" data-autogrow rows="3" placeholder="${hint}">${esc(s.input.details)}</textarea>
     </section>`;
 }
 
@@ -239,7 +279,7 @@ function languageCard(s) {
 }
 
 export function canGenerate(s) {
-  return s.input.platforms.length > 0 && s.input.game.trim() !== '' && s.status.kind !== 'loading';
+  return isInputReady(s.input) && s.status.kind !== 'loading';
 }
 
 function generateBar(s) {
@@ -287,7 +327,7 @@ function emptyCard(s) {
 }
 
 function loadingCard(s) {
-  const names = s.input.platforms.map((id) => platformById(id)?.label).filter(Boolean).join(', ');
+  const names = targetPlatforms(s.input).map((id) => platformById(id)?.label).filter(Boolean).join(', ');
   return `
     <section class="card center">
       <div class="spinner"></div>
@@ -302,7 +342,7 @@ function elapsedSeconds(s) {
 }
 
 function errorCard(s, err) {
-  const ready = s.input.platforms.length && s.input.game.trim();
+  const ready = isInputReady(s.input);
   return `
     <section class="card error">
       <div class="error-head">
@@ -337,7 +377,7 @@ function resultsView(s) {
       <div class="chips">${tabs}</div>
       ${copyButton(s, 'all', 'Копировать всё')}
     </div>
-    ${titlesCard(s, pc)}${descriptionCard(s, pc)}${tagsCard(s, pc)}${thumbnailCard(s, pc)}`;
+    ${titlesCard(s, pc)}${descriptionCard(s, pc)}${tagsCard(s, pc)}${previewCard(s, pc)}`;
 }
 
 function titlesCard(s, pc) {
@@ -393,15 +433,78 @@ function tagsCard(s, pc) {
     </section>`;
 }
 
-function thumbnailCard(s, pc) {
+function imageModelOptions(selected, fetched) {
+  const ids = [...IMAGE_MODEL_PRESETS.map((m) => m.id)];
+  for (const m of fetched) if (!ids.includes(m)) ids.push(m);
+  if (selected && !ids.includes(selected)) ids.unshift(selected);
+  return ids
+    .map((id) => {
+      const note = imageModelNote(id);
+      return `<option value="${esc(id)}" ${id === selected ? 'selected' : ''}>${esc(note ? `${id} — ${note}` : id)}</option>`;
+    })
+    .join('');
+}
+
+/** Блок «Превью (Nano Banana)»: промт, модель, картинка строго по кнопке. */
+function previewCard(s, pc) {
+  const tab = s.activeTab;
+  const preview = s.previews[tab] || { status: { kind: 'idle' }, image: null };
+  const loading = preview.status.kind === 'loading';
+  const img = preview.image;
+  const aspect = platformByLabel(pc.platform)?.aspect || '16:9';
+  const hasPrompt = pc.thumbnail_prompt.trim() !== '';
+
+  let action = '';
+  if (loading) {
+    action = `
+      <div class="row preview-loading">
+        <span class="spinner sm accent"></span>
+        <span class="dim">Nano Banana рисует превью ${aspect}… <span data-preview-elapsed>${previewElapsed(preview)}</span> с</span>
+      </div>`;
+  } else if (!img) {
+    action = `<button class="btn primary big" data-action="generate-preview" data-arg="${tab}" ${hasPrompt ? '' : 'disabled'}>🎨 Сгенерировать превью (Nano Banana)</button>`;
+  }
+
+  const err = preview.status.kind === 'error' ? preview.status.view : null;
+  const errorHtml = err
+    ? `
+      <div class="card error inner">
+        <b class="error-title">⚠ ${esc(err.title)}</b>
+        <p class="error-msg">${esc(err.message)}</p>
+        ${when(err.hint, `<p class="dim">${esc(err.hint)}</p>`)}
+        ${when(err.offerSettings, '<div class="row wrap"><button class="btn" data-action="open-settings">⚙ Открыть настройки</button></div>')}
+      </div>`
+    : '';
+
+  const imageHtml = img
+    ? `
+      <div class="preview-frame"><img class="preview-img" src="data:${esc(img.mime)};base64,${img.data}" alt="Превью" /></div>
+      <p class="faint">${img.width}×${img.height} · ${esc(img.mime)} · ${esc(img.model)}</p>
+      <div class="preview-actions">
+        <button class="btn" data-action="save-preview" data-arg="${tab}">💾 Сохранить</button>
+        <button class="btn" data-action="share-preview" data-arg="${tab}">📤 Поделиться</button>
+        <button class="btn" data-action="generate-preview" data-arg="${tab}" ${loading ? 'disabled' : ''}>🔄 Ещё раз</button>
+      </div>`
+    : '';
+
   return `
     <section class="card">
       <div class="card-head">
-        <h2 class="section-title">Промт для превью</h2><span class="spacer"></span>${copyButton(s, 'thumb')}
+        <h2 class="section-title">🍌 Превью (Nano Banana)</h2><span class="spacer"></span>${copyButton(s, 'thumb', 'Копировать промт')}
       </div>
-      <p class="faint" style="margin:0 0 8px">EN · Midjourney / Flux / Imagen</p>
+      <p class="faint" style="margin:0 0 8px">Картинка рисуется только по кнопке. Промт (EN) можно поправить.</p>
       <textarea class="mono" data-input="thumb" data-autogrow rows="4">${esc(pc.thumbnail_prompt)}</textarea>
+      <label class="field-label">Модель Nano Banana</label>
+      <select data-change="pick-image-model">${imageModelOptions(s.config.image_model, s.availableImageModels)}</select>
+      <div class="preview-action">${action}</div>
+      <p class="faint">Формат ${aspect}. Каждая генерация расходует лимит или бюджет Gemini API.</p>
+      ${errorHtml}
+      ${imageHtml}
     </section>`;
+}
+
+function previewElapsed(preview) {
+  return preview.status.kind === 'loading' ? Math.floor((Date.now() - preview.status.started) / 1000) : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -417,8 +520,8 @@ function settingsScreen(s) {
     .join('');
   const modelsInfo = s.modelsError
     ? `<p class="error-text">${esc(s.modelsError)}</p>`
-    : s.availableModels.length
-      ? `<p class="faint">Доступно моделей для вашего ключа: ${s.availableModels.length}</p>`
+    : s.availableModels.length || s.availableImageModels.length
+      ? `<p class="faint">Доступно для вашего ключа: ${s.availableModels.length} текстовых, ${s.availableImageModels.length} Nano Banana</p>`
       : '';
   const langChips = LANGUAGES.map(
     (l) =>
@@ -467,6 +570,13 @@ function settingsScreen(s) {
           <input data-input="draft" data-arg="model" value="${esc(d.model)}" placeholder="или впишите имя модели вручную"
             autocomplete="off" autocapitalize="off" spellcheck="false" style="margin-top:8px" />
           ${modelsInfo}
+
+          <label class="field-label">Модель картинок превью (Nano Banana)</label>
+          <select data-change="draft-image-model">${imageModelOptions(d.image_model, s.availableImageModels)}</select>
+          <input data-input="draft" data-arg="image_model" value="${esc(d.image_model)}"
+            placeholder="или впишите ID модели вручную, например gemini-nano-banana-2.1"
+            autocomplete="off" autocapitalize="off" spellcheck="false" style="margin-top:8px" />
+          <p class="faint">Картинка рисуется только кнопкой в блоке «Превью» — основная генерация её не тратит.</p>
         </section>
 
         <section class="card">
@@ -511,6 +621,11 @@ export function refreshDynamic(root, s) {
   if (saveBtn) saveBtn.disabled = !canSaveGame(s);
   const genBtn = root.querySelector('[data-dyn="generate"]');
   if (genBtn) genBtn.disabled = !canGenerate(s);
+  const ideaHint = root.querySelector('[data-dyn="idea-hint"]');
+  if (ideaHint) ideaHint.hidden = s.input.videoIdea.trim() !== '';
+  const genPreview = root.querySelector('.preview-action [data-action="generate-preview"]');
+  const pc = s.result?.platforms[s.activeTab];
+  if (genPreview && pc) genPreview.disabled = !pc.thumbnail_prompt.trim();
   root.querySelectorAll('[data-game-chip]').forEach((el) => {
     el.classList.toggle('on', sameGame(el.dataset.gameChip, s.input.game));
   });
@@ -543,6 +658,9 @@ export function refreshCopied(root, s) {
 export function updateElapsed(root, s) {
   const el = root.querySelector('[data-elapsed]');
   if (el) el.textContent = String(elapsedSeconds(s));
+  const pe = root.querySelector('[data-preview-elapsed]');
+  const preview = s.previews[s.activeTab];
+  if (pe && preview) pe.textContent = String(previewElapsed(preview));
 }
 
 /** Высота текстовых полей под содержимое. */

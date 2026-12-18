@@ -3,10 +3,16 @@ package io.github.loonykongux.streamtitle;
 import android.annotation.SuppressLint;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
+import android.provider.MediaStore;
+import android.util.Base64;
 import android.os.Handler;
 import android.os.Looper;
 import android.webkit.JavascriptInterface;
@@ -18,6 +24,9 @@ import android.widget.FrameLayout;
 
 import androidx.activity.ComponentActivity;
 import androidx.activity.OnBackPressedCallback;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
+import androidx.core.content.FileProvider;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
@@ -28,6 +37,8 @@ import androidx.webkit.WebViewClientCompat;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -55,14 +66,25 @@ public class MainActivity extends ComponentActivity {
 
     private final ExecutorService executor = Executors.newFixedThreadPool(2);
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private static final String PICTURES_FOLDER = "StreamTitleGenerator";
+
     private WebView webView;
     private boolean keyboardVisible = false;
+
+    // Сохранение превью на Android 8–9: системный диалог «Сохранить как» (без разрешений).
+    private byte[] pendingSaveBytes;
+    private ActivityResultLauncher<String> savePngLauncher;
+    private ActivityResultLauncher<String> saveJpegLauncher;
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        savePngLauncher = registerForActivityResult(
+                new ActivityResultContracts.CreateDocument("image/png"), this::writePendingImage);
+        saveJpegLauncher = registerForActivityResult(
+                new ActivityResultContracts.CreateDocument("image/jpeg"), this::writePendingImage);
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(BACKGROUND);
@@ -181,7 +203,7 @@ public class MainActivity extends ComponentActivity {
             conn = (HttpURLConnection) target.openConnection();
             conn.setRequestMethod(method);
             conn.setConnectTimeout(15_000);
-            conn.setReadTimeout(120_000);
+            conn.setReadTimeout(180_000); // Картинки Nano Banana рисуются дольше текста.
             JSONObject headers = new JSONObject(
                     headersJson == null || headersJson.isEmpty() ? "{}" : headersJson);
             Iterator<String> keys = headers.keys();
@@ -218,6 +240,130 @@ public class MainActivity extends ComponentActivity {
                 + JSONObject.quote(errorMessage) + ")");
     }
 
+    // ------------------------------------------------------------------
+    // Превью: сохранение в галерею и «Поделиться»
+    // ------------------------------------------------------------------
+
+    private void notifySaved(boolean ok, String message) {
+        deliver("window.__nativeSaved && window.__nativeSaved(" + ok + "," + JSONObject.quote(message) + ")");
+    }
+
+    /** Сохраняет картинку в «Галерея → Pictures/StreamTitleGenerator». */
+    private void saveImage(String base64, String mime, String fileName) {
+        byte[] bytes;
+        try {
+            bytes = Base64.decode(base64, Base64.DEFAULT);
+        } catch (IllegalArgumentException e) {
+            notifySaved(false, "Повреждённые данные картинки");
+            return;
+        }
+        String type = "image/jpeg".equals(mime) ? "image/jpeg" : "image/png";
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            // Android 8–9: системный диалог выбора места, без доступа ко всей памяти.
+            pendingSaveBytes = bytes;
+            mainHandler.post(() -> {
+                if ("image/jpeg".equals(type)) {
+                    saveJpegLauncher.launch(fileName);
+                } else {
+                    savePngLauncher.launch(fileName);
+                }
+            });
+            return;
+        }
+        executor.execute(() -> {
+            ContentResolver resolver = getContentResolver();
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.Images.Media.DISPLAY_NAME, fileName);
+            values.put(MediaStore.Images.Media.MIME_TYPE, type);
+            values.put(MediaStore.Images.Media.RELATIVE_PATH,
+                    Environment.DIRECTORY_PICTURES + File.separator + PICTURES_FOLDER);
+            values.put(MediaStore.Images.Media.IS_PENDING, 1);
+            Uri uri = null;
+            try {
+                uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+                if (uri == null) {
+                    throw new IOException("галерея недоступна");
+                }
+                try (OutputStream out = resolver.openOutputStream(uri)) {
+                    if (out == null) {
+                        throw new IOException("не удалось открыть файл");
+                    }
+                    out.write(bytes);
+                }
+                values.clear();
+                values.put(MediaStore.Images.Media.IS_PENDING, 0);
+                resolver.update(uri, values, null, null);
+                notifySaved(true, "✔ Сохранено в галерею: Pictures/" + PICTURES_FOLDER);
+            } catch (Exception e) {
+                if (uri != null) {
+                    resolver.delete(uri, null, null);
+                }
+                notifySaved(false, "Не удалось сохранить: " + e.getMessage());
+            }
+        });
+    }
+
+    /** Результат системного диалога «Сохранить как» (Android 8–9). */
+    private void writePendingImage(Uri uri) {
+        byte[] bytes = pendingSaveBytes;
+        pendingSaveBytes = null;
+        if (uri == null || bytes == null) {
+            return; // Пользователь закрыл диалог.
+        }
+        executor.execute(() -> {
+            try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                if (out == null) {
+                    throw new IOException("не удалось открыть файл");
+                }
+                out.write(bytes);
+                notifySaved(true, "✔ Превью сохранено");
+            } catch (Exception e) {
+                notifySaved(false, "Не удалось сохранить: " + e.getMessage());
+            }
+        });
+    }
+
+    /** Открывает системное окно «Поделиться» с картинкой (YouTube Studio, Telegram и т.д.). */
+    private void shareImage(String base64, String mime, String fileName) {
+        executor.execute(() -> {
+            try {
+                byte[] bytes = Base64.decode(base64, Base64.DEFAULT);
+                File dir = new File(getCacheDir(), "previews");
+                if (!dir.exists() && !dir.mkdirs()) {
+                    throw new IOException("нет доступа к временной папке");
+                }
+                File[] old = dir.listFiles();
+                if (old != null) {
+                    for (File f : old) {
+                        //noinspection ResultOfMethodCallIgnored
+                        f.delete();
+                    }
+                }
+                File file = new File(dir, fileName);
+                try (FileOutputStream out = new FileOutputStream(file)) {
+                    out.write(bytes);
+                }
+                Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", file);
+                String type = "image/jpeg".equals(mime) ? "image/jpeg" : "image/png";
+                Intent send = new Intent(Intent.ACTION_SEND)
+                        .setType(type)
+                        .putExtra(Intent.EXTRA_STREAM, uri)
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                send.setClipData(ClipData.newRawUri("preview", uri));
+                Intent chooser = Intent.createChooser(send, "Поделиться превью");
+                mainHandler.post(() -> {
+                    try {
+                        startActivity(chooser);
+                    } catch (Exception e) {
+                        notifySaved(false, "Не удалось открыть «Поделиться»");
+                    }
+                });
+            } catch (Exception e) {
+                notifySaved(false, "Не удалось подготовить картинку: " + e.getMessage());
+            }
+        });
+    }
+
     private static String readAll(InputStream stream) throws IOException {
         try (InputStream in = stream; ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             byte[] buffer = new byte[8192];
@@ -250,6 +396,16 @@ public class MainActivity extends ComponentActivity {
         @JavascriptInterface
         public void openUrl(String url) {
             mainHandler.post(() -> openExternal(url));
+        }
+
+        @JavascriptInterface
+        public void saveImage(String base64, String mime, String fileName) {
+            MainActivity.this.saveImage(base64, mime, fileName);
+        }
+
+        @JavascriptInterface
+        public void shareImage(String base64, String mime, String fileName) {
+            MainActivity.this.shareImage(base64, mime, fileName);
         }
 
         @JavascriptInterface

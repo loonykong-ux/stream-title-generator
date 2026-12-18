@@ -5,12 +5,18 @@ import assert from 'node:assert/strict';
 import {
   YOUTUBE_TAGS_TARGET,
   MAX_HASHTAGS,
+  isInputReady,
   platformById,
+  targetPlatforms,
   youtubeTagsLength,
 } from '../app/src/main/assets/js/models.js';
 import {
+  DEFAULT_IMAGE_MODEL,
   defaultConfig,
   filledLinks,
+  imageModelNote,
+  lastContentTypeFor,
+  setLastContentType,
   isSavedGame,
   loadConfig,
   mergeConfig,
@@ -25,8 +31,14 @@ import {
   buildPrompt,
   cleanDescription,
   errorView,
+  extractImage,
   extractText,
   generate,
+  generateImage,
+  imageRequestBody,
+  isImageModel,
+  isTextModel,
+  systemInstruction,
   listModels,
   mapApiError,
   normalizeModel,
@@ -197,7 +209,11 @@ test('listModels() filters text models and follows pages', async () => {
   ];
   let call = 0;
   const http = async () => ({ status: 200, text: JSON.stringify(pages[call++]) });
-  assert.deepEqual(await listModels(http, 'k'), ['gemini-3.8-flash', 'gemini-2.5-flash']);
+  pages[1].models.push({ name: 'models/gemini-nano-banana-2.1', supportedGenerationMethods: ['generateContent'] });
+  assert.deepEqual(await listModels(http, 'k'), {
+    text: ['gemini-3.8-flash', 'gemini-2.5-flash'],
+    image: ['gemini-nano-banana-2.1'],
+  });
 });
 
 test('config: defaults, merge of old data, games and links', () => {
@@ -237,4 +253,81 @@ test('config: save/load roundtrip through storage', () => {
   assert.deepEqual(loadConfig(storage), cfg);
   mem.set('stg.config.v1', '{broken');
   assert.deepEqual(loadConfig(storage), defaultConfig());
+});
+
+test('video mode: prompt from the draft, timestamps, YouTube only', () => {
+  const input = { mode: 'video', platforms: ['tiktok', 'twitch'], game: 'Apex Legends', videoIdea: 'Взял Predator за 3 дня соло' };
+  assert.deepEqual(targetPlatforms(input), ['youtube']);
+  assert.ok(isInputReady(input));
+  assert.ok(!isInputReady({ ...input, videoIdea: '  ' }));
+  assert.ok(!isInputReady({ mode: 'stream', platforms: [], game: 'x' }));
+  const prompt = buildPrompt({
+    ...baseReq,
+    mode: 'video',
+    platforms: targetPlatforms(input),
+    videoIdea: input.videoIdea,
+    contentType: 'Челлендж',
+    details: '18 минут, клатч 1v3',
+    schedule: null,
+  });
+  assert.ok(prompt.includes('Взял Predator за 3 дня соло'));
+  assert.ok(prompt.includes('Таймкоды:') && prompt.includes('00:00 — Вступление'));
+  assert.ok(prompt.includes('16:9') && prompt.includes('заходим на стрим'));
+  assert.ok(!prompt.includes('TikTok') && !prompt.includes('Twitch'));
+  assert.ok(systemInstruction('video').includes('already edited'));
+  assert.ok(buildPrompt({ ...baseReq, mode: 'video', videoIdea: 'x', language: 'en' }).includes('00:00 — Intro'));
+});
+
+test('image: request body, extraction and errors', async () => {
+  const body = imageRequestBody('  neon arena  ', '16:9');
+  assert.equal(body.generationConfig.imageConfig.aspectRatio, '16:9');
+  assert.equal(body.contents[0].parts[0].text, 'neon arena');
+  assert.equal(body.systemInstruction, undefined);
+
+  const ok = { candidates: [{ content: { parts: [{ text: 'hmm', thought: true }, { text: 'Готово' }, { inlineData: { mimeType: 'image/png', data: 'iVBO\nRw==' } }] } }] };
+  assert.deepEqual(extractImage(ok), { data: 'iVBORw==', mime: 'image/png' });
+  const snake = { candidates: [{ content: { parts: [{ inline_data: { mime_type: 'image/jpeg', data: 'AAA=' } }] } }] };
+  assert.equal(extractImage(snake).mime, 'image/jpeg');
+  assert.throws(() => extractImage({ candidates: [{ content: { parts: [{ text: 'Не могу' }] } }] }), (e) => e.kind === 'no_image' && e.message === 'Не могу');
+  assert.throws(() => extractImage({ candidates: [{ content: { parts: [] }, finishReason: 'IMAGE_SAFETY' }] }), (e) => e.kind === 'blocked');
+
+  let seen;
+  const http = async (method, url, headers, reqBody, timeout) => {
+    seen = { url, headers, body: JSON.parse(reqBody), timeout };
+    return { status: 200, text: JSON.stringify(ok) };
+  };
+  const img = await generateImage(http, ' KEY ', 'gemini-nano-banana-2.1', 'arena', '9:16');
+  assert.equal(img.data, 'iVBORw==');
+  assert.ok(seen.url.endsWith('/models/gemini-nano-banana-2.1:generateContent'));
+  assert.equal(seen.headers['x-goog-api-key'], 'KEY');
+  assert.equal(seen.body.generationConfig.imageConfig.aspectRatio, '9:16');
+  assert.equal(seen.timeout, 180);
+  await assert.rejects(generateImage(http, 'k', 'm', '   '), (e) => e.kind === 'empty_prompt');
+  const quota = async () => ({ status: 429, text: '{"error":{"message":"limit: 0"}}' });
+  const err = await generateImage(quota, 'k', 'gemini-nano-banana-3', 'x').catch((e) => e);
+  assert.equal(err.kind, 'rate_limit');
+  assert.match(errorView(err, { image: true }).hint, /платном тарифе/);
+  assert.doesNotMatch(errorView(err).hint, /включите оплату/);
+});
+
+test('model kinds and config for modes and Nano Banana', () => {
+  for (const m of ['gemini-nano-banana-2.1', 'gemini-3.1-flash-lite-image', 'gemini-3-pro-image', 'gemini-2.5-flash-image']) {
+    assert.ok(isImageModel(m), m);
+    assert.ok(!isTextModel(m), m);
+  }
+  assert.ok(!isImageModel('imagen-4.0-generate-001'));
+  assert.ok(isTextModel('gemini-3.8-flash') && !isImageModel('gemini-3.8-flash'));
+
+  const cfg = defaultConfig();
+  assert.equal(cfg.image_model, DEFAULT_IMAGE_MODEL);
+  assert.equal(cfg.mode, 'stream');
+  assert.equal(lastContentTypeFor(cfg, 'video'), 'Челлендж');
+  setLastContentType(cfg, 'video', ' Обзор ');
+  setLastContentType(cfg, 'stream', 'Казуальная игра');
+  assert.equal(lastContentTypeFor(cfg, 'video'), 'Обзор');
+  assert.equal(lastContentTypeFor(cfg, 'stream'), 'Казуальная игра');
+  const old = mergeConfig({ api_key: 'k', image_model: '', mode: 'weird' });
+  assert.equal(old.image_model, DEFAULT_IMAGE_MODEL);
+  assert.equal(old.mode, 'stream');
+  assert.match(imageModelNote('gemini-nano-banana-3'), /платный/);
 });

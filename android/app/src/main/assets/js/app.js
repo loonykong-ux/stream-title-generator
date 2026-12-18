@@ -3,21 +3,24 @@
 // (см. MainActivity.java). В обычном браузере — через fetch / navigator.clipboard.
 
 import * as ui from './ui.js';
-import { CONTENT_TYPES, GAME_PRESETS, PLATFORMS, platformContentAsText } from './models.js';
+import { GAME_PRESETS, PLATFORMS, isInputReady, notReadyHint, platformByLabel, platformContentAsText, targetPlatforms } from './models.js';
 import {
+  DEFAULT_IMAGE_MODEL,
   DEFAULT_MODEL,
   cloneConfig,
   filledLinks,
   forgetGame,
+  lastContentTypeFor,
   linkEnabled,
   loadConfig,
   rememberGame,
   saveConfig,
   saveGame,
+  setLastContentType,
   setLinkEnabled,
   setSavedGames,
 } from './config.js';
-import { GeminiError, REQUEST_TIMEOUT_SECS, errorView, generate, listModels } from './gemini.js';
+import { GeminiError, REQUEST_TIMEOUT_SECS, errorView, generate, generateImage, listModels } from './gemini.js';
 
 const bridge = window.AndroidBridge || null;
 const root = document.getElementById('app');
@@ -33,18 +36,24 @@ const startPlatforms = initialConfig.selected_platforms.filter((id) => validIds.
 const state = {
   config: initialConfig,
   input: {
+    mode: initialConfig.mode,
     platforms: startPlatforms.length ? startPlatforms : ['youtube'],
     game: initialConfig.recent_games[0] || '',
-    contentType: initialConfig.last_content_type || CONTENT_TYPES[0],
+    videoIdea: '',
+    contentType: lastContentTypeFor(initialConfig, initialConfig.mode),
     details: '',
   },
   tab: 'input',
   status: { kind: 'idle' },
   result: null,
   activeTab: 0,
+  /** Блоки «Превью (Nano Banana)» по вкладкам: { status, image: {data, mime, width, height, model} } */
+  previews: [],
+  resultGeneration: 0,
   settingsDraft: null,
   showKey: false,
   availableModels: [],
+  availableImageModels: [],
   modelsLoading: false,
   modelsError: null,
   gamesEditor: null,
@@ -73,6 +82,7 @@ function render() {
   const winY = window.scrollY;
   const overlayY = root.querySelector('[data-keep-scroll]')?.scrollTop || 0;
   root.innerHTML = ui.renderApp(state);
+  document.body.classList.toggle('no-gen', state.tab !== 'input');
   ui.afterRender(root);
   const overlay = root.querySelector('[data-keep-scroll]');
   if (overlay) overlay.scrollTop = overlayY;
@@ -118,7 +128,7 @@ window.__nativeHttp = (id, status, text, errorKind, errorMessage) => {
   else p.resolve({ status, text: text || '' });
 };
 
-function http(method, url, headers, body) {
+function http(method, url, headers, body, timeoutSecs = REQUEST_TIMEOUT_SECS) {
   if (bridge?.httpRequest) {
     return new Promise((resolve, reject) => {
       const id = ++httpSeq;
@@ -127,7 +137,7 @@ function http(method, url, headers, body) {
     });
   }
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_SECS * 1000);
+  const timer = setTimeout(() => ctrl.abort(), timeoutSecs * 1000);
   return fetch(url, { method, headers, body: body ?? undefined, signal: ctrl.signal })
     .then(async (r) => ({ status: r.status, text: await r.text() }))
     .catch((e) => {
@@ -198,8 +208,8 @@ function copy(id) {
 async function startGeneration() {
   if (state.status.kind === 'loading') return;
   const cfg = state.config;
-  if (!state.input.platforms.length || !state.input.game.trim()) {
-    ui.showToast('Выберите платформу и укажите игру', true);
+  if (!isInputReady(state.input)) {
+    ui.showToast(notReadyHint(state.input), true);
     return;
   }
   if (!cfg.api_key.trim()) {
@@ -208,14 +218,18 @@ async function startGeneration() {
     return;
   }
 
-  rememberGame(cfg, state.input.game);
-  cfg.selected_platforms = [...state.input.platforms];
-  cfg.last_content_type = state.input.contentType.trim();
+  const input = state.input;
+  rememberGame(cfg, input.game);
+  if (input.mode === 'stream') cfg.selected_platforms = [...input.platforms];
+  setLastContentType(cfg, input.mode, input.contentType);
+  cfg.mode = input.mode;
   persist();
 
   const req = {
-    platforms: [...state.input.platforms],
-    game: state.input.game,
+    mode: input.mode,
+    platforms: targetPlatforms(input),
+    game: input.game,
+    videoIdea: input.videoIdea,
     contentType: state.input.contentType,
     details: state.input.details,
     language: cfg.language,
@@ -235,6 +249,8 @@ async function startGeneration() {
     const result = await generate(http, cfg.api_key, cfg.model, req);
     state.result = result;
     state.activeTab = 0;
+    state.resultGeneration += 1;
+    state.previews = result.platforms.map(() => ({ status: { kind: 'idle' }, image: null }));
     const seconds = (Date.now() - started) / 1000;
     state.status = { kind: 'done', seconds };
     ui.showToast(`✔ Готово за ${seconds.toFixed(1)} с`);
@@ -258,15 +274,100 @@ async function fetchModels() {
   state.modelsError = null;
   render();
   try {
-    const list = await listModels(http, key);
-    if (list.length) state.availableModels = list;
-    else state.modelsError = 'Сервер вернул пустой список моделей.';
+    const lists = await listModels(http, key);
+    if (!lists.text.length && !lists.image.length) state.modelsError = 'Сервер вернул пустой список моделей.';
+    if (lists.text.length) state.availableModels = lists.text;
+    state.availableImageModels = lists.image;
   } catch (e) {
     const v = errorView(e);
     state.modelsError = `${v.title}: ${v.message}`;
   } finally {
     state.modelsLoading = false;
     requestRender();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Превью (Nano Banana) — только по кнопке
+// ---------------------------------------------------------------------------
+
+/** Размеры картинки из base64 (без отрисовки). */
+function imageSize(mime, data) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve({ width: img.naturalWidth, height: img.naturalHeight });
+    img.onerror = () => resolve(null);
+    img.src = `data:${mime};base64,${data}`;
+  });
+}
+
+async function generatePreview(tab) {
+  const pc = state.result?.platforms[tab];
+  if (!pc) return;
+  const preview = (state.previews[tab] ||= { status: { kind: 'idle' }, image: null });
+  if (preview.status.kind === 'loading') return;
+  const model = state.config.image_model;
+  const aspect = platformByLabel(pc.platform)?.aspect || '16:9';
+  const generation = state.resultGeneration;
+  preview.status = { kind: 'loading', started: Date.now() };
+  render();
+  const tick = setInterval(() => ui.updateElapsed(root, state), 500);
+  try {
+    const img = await generateImage(http, state.config.api_key, model, pc.thumbnail_prompt, aspect);
+    const size = await imageSize(img.mime, img.data);
+    if (!size) throw new GeminiError('bad_response', 'Не удалось открыть картинку из ответа.');
+    if (generation !== state.resultGeneration) return; // Пришёл ответ для старого результата.
+    preview.image = { ...img, ...size, model };
+    preview.status = { kind: 'idle' };
+    ui.showToast('✔ Превью готово');
+  } catch (e) {
+    if (generation === state.resultGeneration) preview.status = { kind: 'error', view: errorView(e, { image: true }) };
+  } finally {
+    clearInterval(tick);
+    requestRender();
+  }
+}
+
+function previewFileName(tab, mime) {
+  const pc = state.result?.platforms[tab];
+  const platform = String(pc?.platform || 'youtube').toLowerCase().replace(/\s+/g, '-');
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '');
+  return `preview-${platform}-${stamp}.${mime === 'image/jpeg' ? 'jpg' : 'png'}`;
+}
+
+// Вызывается из Java после сохранения: window.__nativeSaved(ok, message)
+window.__nativeSaved = (ok, message) => ui.showToast(message || (ok ? '✔ Сохранено' : 'Не удалось сохранить'), !ok);
+
+function savePreview(tab) {
+  const img = state.previews[tab]?.image;
+  if (!img) return;
+  const name = previewFileName(tab, img.mime);
+  if (bridge?.saveImage) {
+    bridge.saveImage(img.data, img.mime, name);
+    return;
+  }
+  const a = document.createElement('a');
+  a.href = `data:${img.mime};base64,${img.data}`;
+  a.download = name;
+  a.click();
+  ui.showToast('✔ Превью сохранено');
+}
+
+async function sharePreview(tab) {
+  const img = state.previews[tab]?.image;
+  if (!img) return;
+  const name = previewFileName(tab, img.mime);
+  if (bridge?.shareImage) {
+    bridge.shareImage(img.data, img.mime, name);
+    return;
+  }
+  try {
+    const bytes = Uint8Array.from(atob(img.data), (c) => c.charCodeAt(0));
+    const file = new File([bytes], name, { type: img.mime });
+    if (navigator.canShare?.({ files: [file] })) await navigator.share({ files: [file] });
+    else savePreview(tab);
+  } catch {
+    // Пользователь закрыл окно «Поделиться» — ничего не делаем.
   }
 }
 
@@ -286,11 +387,14 @@ function saveSettings() {
   if (!d) return;
   d.api_key = d.api_key.trim().replace(/^"+|"+$/g, '').trim();
   d.model = d.model.trim().replace(/^models\//, '') || DEFAULT_MODEL;
+  d.image_model = d.image_model.trim().replace(/^models\//, '') || DEFAULT_IMAGE_MODEL;
   // История и последние выборы живут в основном конфиге — не затираем их черновиком.
   d.recent_games = state.config.recent_games;
   d.saved_games = state.config.saved_games;
   d.selected_platforms = state.config.selected_platforms;
   d.last_content_type = state.config.last_content_type;
+  d.last_video_content_type = state.config.last_video_content_type;
+  d.mode = state.config.mode;
 
   const keyChanged = d.api_key !== state.config.api_key;
   state.config = d;
@@ -363,6 +467,24 @@ function act(action, arg) {
     case 'games-cancel':
       s.gamesEditor = null;
       break;
+    case 'set-mode': {
+      if (s.input.mode === arg) return;
+      setLastContentType(s.config, s.input.mode, s.input.contentType);
+      s.input.mode = arg;
+      s.input.contentType = lastContentTypeFor(s.config, arg);
+      s.config.mode = arg;
+      persist();
+      break;
+    }
+    case 'generate-preview':
+      generatePreview(Number(arg));
+      return;
+    case 'save-preview':
+      savePreview(Number(arg));
+      return;
+    case 'share-preview':
+      sharePreview(Number(arg));
+      return;
     case 'pick-content-type':
       s.input.contentType = arg;
       break;
@@ -429,6 +551,9 @@ function onInput(name, arg, value) {
     case 'game':
       s.input.game = value;
       break;
+    case 'video-idea':
+      s.input.videoIdea = value;
+      break;
     case 'content-type':
       s.input.contentType = value;
       break;
@@ -459,6 +584,17 @@ function onInput(name, arg, value) {
 function onChange(name, arg, value) {
   const d = state.settingsDraft;
   switch (name) {
+    case 'pick-image-model':
+      state.config.image_model = value;
+      persist();
+      render();
+      break;
+    case 'draft-image-model':
+      if (d) {
+        d.image_model = value;
+        render();
+      }
+      break;
     case 'pick-model':
       if (d) {
         d.model = value;

@@ -1,7 +1,7 @@
 // Сохранение настроек: API-ключ, модель, ссылки, расписание, история и «Мои игры».
 // Хранится в localStorage внутри приложения (данные остаются на телефоне).
 
-import { GAME_PRESETS, LINK_FIELDS, sameGame } from './models.js';
+import { GAME_PRESETS, LINK_FIELDS, MODES, contentTypesFor, sameGame } from './models.js';
 
 const STORAGE_KEY = 'stg.config.v1';
 const MAX_RECENT_GAMES = 12;
@@ -17,12 +17,31 @@ export const MODEL_PRESETS = [
   'gemini-3.5-flash-lite',
 ];
 
+/** Модель Nano Banana по умолчанию: основная быстрая модель генерации изображений Gemini. */
+export const DEFAULT_IMAGE_MODEL = 'gemini-nano-banana-2.1';
+
+/** Модели Nano Banana для списка. Любой другой ID можно вписать вручную в настройках. */
+export const IMAGE_MODEL_PRESETS = [
+  { id: 'gemini-nano-banana-2.1', note: 'Nano Banana 2.1 — основная, быстрая' },
+  { id: 'gemini-3.1-flash-lite-image', note: 'Nano Banana 2 Lite — самая быстрая и дешёвая' },
+  { id: 'gemini-nano-banana-3', note: 'Nano Banana 3 — новейшая, только платный тариф' },
+  { id: 'gemini-3.1-flash-image', note: 'Nano Banana 2' },
+  { id: 'gemini-3-pro-image', note: 'Nano Banana Pro — максимум качества' },
+  { id: 'gemini-2.5-flash-image', note: 'Nano Banana — первая версия' },
+];
+
+export function imageModelNote(id) {
+  return IMAGE_MODEL_PRESETS.find((m) => m.id === id)?.note || '';
+}
+
 export function defaultConfig() {
   const links = { hidden: [] };
   for (const f of LINK_FIELDS) links[f.key] = '';
   return {
     api_key: '',
     model: DEFAULT_MODEL,
+    image_model: DEFAULT_IMAGE_MODEL,
+    mode: 'stream',
     language: 'ru',
     channel_name: '',
     links,
@@ -32,6 +51,7 @@ export function defaultConfig() {
     saved_games: [...GAME_PRESETS],
     selected_platforms: ['youtube'],
     last_content_type: '',
+    last_video_content_type: '',
   };
 }
 
@@ -50,7 +70,21 @@ export function mergeConfig(raw) {
     if (Array.isArray(raw.links.hidden)) cfg.links.hidden = raw.links.hidden.filter((x) => typeof x === 'string');
   }
   if (!cfg.model.trim()) cfg.model = DEFAULT_MODEL;
+  if (!cfg.image_model.trim()) cfg.image_model = DEFAULT_IMAGE_MODEL;
+  if (!MODES.some((m) => m.id === cfg.mode)) cfg.mode = 'stream';
   return cfg;
+}
+
+/** Последний тип контента для режима (или первый пресет). */
+export function lastContentTypeFor(cfg, mode) {
+  const last = mode === 'video' ? cfg.last_video_content_type : cfg.last_content_type;
+  return String(last || '').trim() || contentTypesFor(mode)[0];
+}
+
+export function setLastContentType(cfg, mode, value) {
+  const v = String(value || '').trim();
+  if (mode === 'video') cfg.last_video_content_type = v;
+  else cfg.last_content_type = v;
 }
 
 export function loadConfig(storage = globalThis.localStorage) {

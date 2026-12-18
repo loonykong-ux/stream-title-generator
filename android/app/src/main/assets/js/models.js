@@ -87,6 +87,46 @@ export const CONTENT_TYPES = [
   'Общение с чатом',
 ];
 
+/** Типы контента для режима «Видео». */
+export const VIDEO_CONTENT_TYPES = [
+  'Челлендж',
+  'Гайд / Разбор',
+  'Нарезка моментов',
+  'Прохождение',
+  'Обзор',
+  'Летсплей',
+  'Турнир',
+];
+
+/** Режимы генерации: прямой эфир или уже смонтированный ролик. */
+export const MODES = [
+  { id: 'stream', label: 'Стрим', icon: '📡', hint: 'Прямой эфир: названия, описание и теги для трансляции' },
+  { id: 'video', label: 'Видео', icon: '🎬', hint: 'Готовый ролик: Gemini докрутит название, описание с таймкодами, теги и превью' },
+];
+
+export function modeById(id) {
+  return MODES.find((m) => m.id === id) || MODES[0];
+}
+
+export function contentTypesFor(mode) {
+  return mode === 'video' ? VIDEO_CONTENT_TYPES : CONTENT_TYPES;
+}
+
+/** Готов ли ввод к генерации: стрим — платформа и игра, видео — идея ролика. */
+export function isInputReady(input) {
+  if (input.mode === 'video') return String(input.videoIdea || '').trim() !== '';
+  return input.platforms.length > 0 && String(input.game || '').trim() !== '';
+}
+
+export function notReadyHint(input) {
+  return input.mode === 'video' ? 'Впишите примерное название или идею видео' : 'Выберите платформу и укажите игру';
+}
+
+/** Для каких площадок генерировать: видео — всегда ролик для YouTube. */
+export function targetPlatforms(input) {
+  return input.mode === 'video' ? ['youtube'] : [...input.platforms];
+}
+
 export const LANGUAGES = [
   { id: 'ru', label: 'Русский', prompt: 'Russian' },
   { id: 'en', label: 'English', prompt: 'English' },
@@ -122,7 +162,7 @@ export function platformContentAsText(pc) {
   const titles = pc.titles.map((t, i) => `${i + 1}. ${t}`).join('\n');
   return (
     `НАЗВАНИЯ\n${titles}\n\nОПИСАНИЕ\n${pc.description}\n\nТЕГИ\n` +
-    `${pc.tags.comma_line}\n${pc.tags.hashtag_line}\n\nПРОМТ ДЛЯ ПРЕВЬЮ\n${pc.thumbnail_prompt}\n`
+    `${pc.tags.comma_line}\n${pc.tags.hashtag_line}\n\nПРОМТ ДЛЯ ПРЕВЬЮ (NANO BANANA)\n${pc.thumbnail_prompt}\n`
   );
 }
 

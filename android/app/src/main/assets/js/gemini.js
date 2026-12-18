@@ -13,6 +13,8 @@ import {
 
 const API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 export const REQUEST_TIMEOUT_SECS = 120;
+/** Картинки рисуются дольше текста. */
+export const IMAGE_TIMEOUT_SECS = 180;
 
 // ---------------------------------------------------------------------------
 // Ошибки
@@ -41,17 +43,35 @@ const ERROR_TEXT = {
   server: ['Сервер Gemini временно недоступен', 'Модель перегружена. Повторите через минуту.'],
   bad_response: ['Не удалось разобрать ответ модели', 'Повторите генерацию. Если не помогает — смените модель.'],
   api: ['Ошибка Gemini API', 'Проверьте настройки и повторите запрос.'],
+  empty_prompt: ['Промт пустой', 'Сначала сгенерируйте тексты или впишите промт вручную.'],
+  no_image: ['Модель не вернула картинку', 'Уточните промт (что именно нарисовать) или выберите другую модель Nano Banana.'],
+};
+
+/** У картинок свои частые причины ошибок — подсказки для блока «Превью (Nano Banana)». */
+const IMAGE_HINTS = {
+  rate_limit:
+    'Генерация картинок в Gemini API часто доступна только на платном тарифе: включите оплату для ключа ' +
+    'в Google AI Studio или выберите другую модель Nano Banana. На платном тарифе — подождите и повторите.',
+  forbidden: 'Модель может быть доступна только на платном тарифе — проверьте оплату для ключа в Google AI Studio.',
+  bad_model:
+    'Выберите другую модель Nano Banana или впишите актуальный ID в настройках («Список» покажет доступные для ключа).',
+  model_unavailable:
+    'Выберите другую модель Nano Banana или впишите актуальный ID в настройках («Список» покажет доступные для ключа).',
+  blocked: 'Фильтры не пропустили картинку — уберите из промта спорные детали и повторите.',
 };
 
 const SETTINGS_KINDS = new Set(['no_key', 'bad_model', 'invalid_key', 'model_unavailable', 'forbidden']);
 
-/** Ошибка в виде, готовом к показу. */
-export function errorView(err) {
+/** Ошибка в виде, готовом к показу. image: true — подсказки для блока превью. */
+export function errorView(err, { image = false } = {}) {
   const kind = err instanceof GeminiError ? err.kind : 'api';
-  const [title, hint] = ERROR_TEXT[kind] || ERROR_TEXT.api;
+  const [title, baseHint] = ERROR_TEXT[kind] || ERROR_TEXT.api;
+  const hint = (image && IMAGE_HINTS[kind]) || baseHint;
   let message = err?.message || '';
   if (kind === 'no_key') message = 'Добавьте ключ Gemini API в настройках.';
-  if (kind === 'timeout') message = `Ответа нет дольше ${REQUEST_TIMEOUT_SECS} секунд.`;
+  if (kind === 'empty_prompt') message = 'Впишите промт для превью.';
+  if (kind === 'no_image') message = message.trim() ? `Ответ модели: ${message.trim()}` : 'В ответе нет изображения.';
+  if (kind === 'timeout') message = `Ответа нет дольше ${image ? IMAGE_TIMEOUT_SECS : REQUEST_TIMEOUT_SECS} секунд.`;
   if (kind === 'truncated') message = 'Модель достигла лимита длины ответа и не закончила JSON.';
   if (kind === 'rate_limit' && err.retryAfter) message += `\nПовторить можно через ${err.retryAfter}.`;
   if (kind === 'model_unavailable') message = `Модель «${err.model}»: ${message}`;
@@ -63,29 +83,106 @@ export function errorView(err) {
 // Промт и схема ответа
 // ---------------------------------------------------------------------------
 
-export function systemInstruction() {
-  return (
-    'You are a senior content strategist for gaming live streams and short-form gaming videos. ' +
-    'You write titles that make viewers click: specific, energetic and confident. ' +
-    'Never use self-deprecating humor, never mock the streamer or their skill, no fake drama, ' +
-    'no clickbait lies, no ALL-CAPS for whole titles (one or two emphasized words are fine). ' +
-    'Follow the rules of each platform exactly. Return only JSON that matches the provided schema.'
-  );
+const STYLE_RULES =
+  'Never use self-deprecating humor, never mock the creator or their skill, no fake drama, ' +
+  'no clickbait lies, no ALL-CAPS for whole titles (one or two emphasized words are fine).';
+
+export function systemInstruction(mode = 'stream') {
+  const role =
+    mode === 'video'
+      ? 'You are a senior YouTube strategist for gaming videos. The creator has already edited the video ' +
+        'and gives you a rough title or idea. You turn it into stronger, clickable YouTube packaging: ' +
+        'hooks, intrigue or a concrete result, optimized for YouTube search and click-through rate, ' +
+        'while staying true to what is actually in the video.'
+      : 'You are a senior content strategist for gaming live streams and short-form gaming videos. ' +
+        'You write titles that make viewers click: specific, energetic and confident. ' +
+        'Follow the rules of each platform exactly.';
+  return `${role} ${STYLE_RULES} Return only JSON that matches the provided schema.`;
 }
 
+const TAGS_RULE =
+  "- tags.items: tags without '#', most important first; tags.comma_line: the same tags joined with \", \"; " +
+  'tags.hashtag_line: the 10-15 most important tags as hashtags without spaces inside a tag, separated by single spaces.\n';
+
 /**
- * req = { platforms: [id], game, contentType, details, language: 'ru'|'en',
- *         channelName, links: [[name, url]], schedule: string | null }
+ * req = { mode: 'stream'|'video', platforms: [id], game, videoIdea, contentType, details,
+ *         language: 'ru'|'en', channelName, links: [[name, url]], schedule: string | null }
  * schedule === null — расписание не ставить; '' — плейсхолдер.
  */
 export function buildPrompt(req) {
-  const lang = (LANGUAGES.find((l) => l.id === req.language) || LANGUAGES[0]).prompt;
-  const russian = req.language !== 'en';
+  return req.mode === 'video' ? buildVideoPrompt(req) : buildStreamPrompt(req);
+}
+
+function buildStreamPrompt(req) {
   let p = 'Create stream packaging for the following stream.\n\n';
-  p += `Game: ${req.game.trim()}\n`;
+  p += `Game: ${String(req.game || '').trim()}\n`;
   if (req.contentType?.trim()) p += `Content type / mood: ${req.contentType.trim()}\n`;
   if (req.details?.trim()) p += `Key details and highlights: ${req.details.trim()}\n`;
-  if (req.channelName?.trim()) p += `Channel / streamer name: ${req.channelName.trim()}\n`;
+  p += commonContext(req);
+
+  p += '\nPlatforms (return exactly one object per platform, in this order):\n';
+  for (const id of req.platforms) {
+    const pl = platformById(id);
+    p += `- ${pl.label}: ${pl.rules} Thumbnail aspect ratio ${pl.aspect}.\n`;
+  }
+
+  p +=
+    '\nFor every platform return:\n' +
+    '- titles: exactly 5 different title options (different angles: result/goal, emotion, curiosity, challenge, community).\n' +
+    '- description: ready to paste, with line breaks.\n' +
+    TAGS_RULE +
+    '- thumbnail_prompt: one detailed English prompt for an image model (Nano Banana / Midjourney / Flux): subject, action, ' +
+    'composition, lighting, color palette, mood, camera angle, style. Bold readable composition with empty space ' +
+    'for a title, but do NOT render any text, letters or logos in the image. End with the aspect ratio.\n';
+  return p;
+}
+
+function buildVideoPrompt(req) {
+  const russian = req.language !== 'en';
+  let p =
+    'Create YouTube packaging for an already edited gaming video. ' +
+    "Improve the creator's draft — do not invent a different video.\n\n";
+  p += `Draft title / idea of the video: ${String(req.videoIdea || '').trim()}\n`;
+  if (req.game?.trim()) p += `Game: ${req.game.trim()}\n`;
+  if (req.contentType?.trim()) p += `Video type: ${req.contentType.trim()}\n`;
+  if (req.details?.trim()) p += `Video details (duration, key moments, what happened, editing notes): ${req.details.trim()}\n`;
+  p += commonContext(req);
+
+  const [heading, first, other] = russian
+    ? ['Таймкоды:', '00:00 — Вступление', 'XX:XX — <короткое название раздела>']
+    : ['Timestamps:', '00:00 — Intro', 'XX:XX — <short chapter name>'];
+  p += '\nReturn exactly one object with platform "YouTube":\n';
+  p +=
+    '- titles: exactly 5 stronger, clickable YouTube video titles based on the draft. Keep the core idea and facts ' +
+    'of the draft and add a hook, intrigue or a concrete result (numbers, stakes, outcome). Max 100 characters, ' +
+    'ideally 45-70, the strongest words first. This is a finished video, not a live stream: never use phrases like ' +
+    '"заходим на стрим", "стрим", "live", "в прямом эфире", "go live".\n';
+  p +=
+    "- description: ready-to-paste YouTube video description with line breaks: 1-2 hook lines (they show before 'Show more'), " +
+    `2-3 short lines about what the viewer will see and get, then a timestamps block that starts with the line "${heading}", ` +
+    `then "${first}", then 4-7 lines in the format "${other}" based on the video details (keep XX:XX as placeholders ` +
+    'for the creator to fill in), then the links block (only if links are given), the schedule (only if requested), ' +
+    'a short call to like and subscribe, and 3 hashtags at the very end.\n';
+  p +=
+    '- tags: 35-45 YouTube search tags ordered from most to least important: game name and its spellings, ' +
+    'what happens in the video, mode, characters or builds, long-tail search phrases people really type. ' +
+    "Aim for about 550 characters in total: the app trims the least important tags at the end to fit YouTube's " +
+    '500-character limit.\n';
+  p += TAGS_RULE;
+  p +=
+    '- thumbnail_prompt: one detailed English prompt for a clickable 16:9 YouTube video thumbnail ' +
+    '(for Nano Banana / Midjourney / Flux): one clear focal subject, strong emotion or tension, a visual hook ' +
+    'that matches the best title, high contrast, saturated colors, bold composition readable at small size, ' +
+    'empty space for a short title. Do NOT render any text, letters or logos. End with "Aspect ratio 16:9."\n';
+  return p;
+}
+
+/** Общая часть промта: канал, язык, ссылки, расписание. */
+function commonContext(req) {
+  const lang = (LANGUAGES.find((l) => l.id === req.language) || LANGUAGES[0]).prompt;
+  const russian = req.language !== 'en';
+  let p = '';
+  if (req.channelName?.trim()) p += `Channel / creator name: ${req.channelName.trim()}\n`;
 
   p += `\nLanguage: write titles, descriptions and tags in ${lang}. The thumbnail_prompt must always be in English.\n`;
 
@@ -107,23 +204,18 @@ export function buildPrompt(req) {
   } else {
     p += `Stream schedule: ${req.schedule.trim()}\n`;
   }
-
-  p += '\nPlatforms (return exactly one object per platform, in this order):\n';
-  for (const id of req.platforms) {
-    const pl = platformById(id);
-    p += `- ${pl.label}: ${pl.rules} Thumbnail aspect ratio ${pl.aspect}.\n`;
-  }
-
-  p +=
-    '\nFor every platform return:\n' +
-    '- titles: exactly 5 different title options (different angles: result/goal, emotion, curiosity, challenge, community).\n' +
-    '- description: ready to paste, with line breaks.\n' +
-    "- tags.items: tags without '#', most important first; tags.comma_line: the same tags joined with \", \"; " +
-    'tags.hashtag_line: the 10-15 most important tags as hashtags without spaces inside a tag, separated by single spaces.\n' +
-    '- thumbnail_prompt: one detailed English prompt for Midjourney / Flux / Imagen: subject, action, ' +
-    'composition, lighting, color palette, mood, camera angle, style. Bold readable composition with empty space ' +
-    'for a title, but do NOT render any text, letters or logos in the image. End with the aspect ratio.\n';
   return p;
+}
+
+/** Тело запроса на картинку: строго промт пользователя + соотношение сторон. */
+export function imageRequestBody(prompt, aspectRatio) {
+  return {
+    contents: [{ role: 'user', parts: [{ text: String(prompt || '').trim() }] }],
+    generationConfig: {
+      responseModalities: ['TEXT', 'IMAGE'],
+      imageConfig: { aspectRatio },
+    },
+  };
 }
 
 export function responseSchema(platformIds) {
@@ -198,6 +290,25 @@ export function extractText(resp) {
   }
   if (!text.trim()) throw new GeminiError('bad_response', 'Модель вернула пустой ответ.');
   return text;
+}
+
+/** Достаёт картинку из ответа Nano Banana: { data: base64, mime }. */
+export function extractImage(resp) {
+  const reason = resp?.promptFeedback?.blockReason;
+  if (reason) throw new GeminiError('blocked', `Запрос отклонён: ${reason}`);
+  const candidate = (resp?.candidates || [])[0];
+  if (!candidate) throw new GeminiError('bad_response', 'В ответе нет вариантов (candidates).');
+  const parts = (candidate.content?.parts || []).filter((p) => !p.thought);
+  for (const part of parts) {
+    const inline = part.inlineData || part.inline_data;
+    const data = String(inline?.data || '').replace(/\s+/g, '');
+    if (data) return { data, mime: inline.mimeType || inline.mime_type || 'image/png' };
+  }
+  const finish = candidate.finishReason || '';
+  const blocked = ['SAFETY', 'IMAGE_SAFETY', 'PROHIBITED_CONTENT', 'IMAGE_PROHIBITED_CONTENT', 'BLOCKLIST', 'SPII', 'RECITATION', 'IMAGE_RECITATION'];
+  if (blocked.includes(finish)) throw new GeminiError('blocked', `Причина: ${finish}`);
+  const text = parts.map((p) => p.text || '').join(' ').trim();
+  throw new GeminiError('no_image', [...text].slice(0, 400).join(''));
 }
 
 /** Убирает строки-плейсхолдеры ссылок, (опционально) расписания и лишние пустые строки. */
@@ -296,8 +407,13 @@ export function normalizeModel(model) {
 }
 
 export function isTextModel(name) {
-  const exclude = ['embedding', 'tts', 'image', 'audio', 'live', 'robotics', 'computer-use', 'aqa', 'veo', 'imagen', 'transcribe'];
+  const exclude = ['embedding', 'tts', 'image', 'audio', 'live', 'robotics', 'computer-use', 'aqa', 'veo', 'imagen', 'transcribe', 'nano-banana'];
   return name.includes('gemini') && !exclude.some((x) => name.includes(x));
+}
+
+/** Модели генерации изображений (Nano Banana): `…-image`, `gemini-nano-banana-…`. */
+export function isImageModel(name) {
+  return (name.includes('nano-banana') || name.includes('-image')) && !name.includes('imagen');
 }
 
 export function mapApiError(code, body, model) {
@@ -342,7 +458,7 @@ export async function generate(http, apiKey, model, req) {
   if (!key) throw new GeminiError('no_key');
   const m = normalizeModel(model);
   const body = {
-    systemInstruction: { parts: [{ text: systemInstruction() }] },
+    systemInstruction: { parts: [{ text: systemInstruction(req.mode) }] },
     contents: [{ role: 'user', parts: [{ text: buildPrompt(req) }] }],
     generationConfig: {
       responseMimeType: 'application/json',
@@ -375,10 +491,35 @@ export async function generate(http, apiKey, model, req) {
   return result;
 }
 
+/** Рисует картинку превью строго по промту. Возвращает { data: base64, mime }. */
+export async function generateImage(http, apiKey, model, prompt, aspectRatio = '16:9') {
+  const key = String(apiKey || '').trim();
+  if (!key) throw new GeminiError('no_key');
+  if (!String(prompt || '').trim()) throw new GeminiError('empty_prompt');
+  const m = normalizeModel(model);
+  const res = await http(
+    'POST',
+    `${API_BASE}/models/${m}:generateContent`,
+    { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+    JSON.stringify(imageRequestBody(prompt, aspectRatio)),
+    IMAGE_TIMEOUT_SECS,
+  );
+  if (res.status < 200 || res.status >= 300) throw mapApiError(res.status, res.text, m);
+  let parsed;
+  try {
+    parsed = JSON.parse(res.text);
+  } catch (e) {
+    throw new GeminiError('bad_response', `Неожиданный формат ответа: ${e.message}`);
+  }
+  return extractImage(parsed);
+}
+
+/** Модели для ключа: { text: [...], image: [...] } (Nano Banana — отдельно). */
 export async function listModels(http, apiKey) {
   const key = String(apiKey || '').trim();
   if (!key) throw new GeminiError('no_key');
   const names = [];
+  const images = [];
   let pageToken = '';
   for (let page = 0; page < 5; page++) {
     let url = `${API_BASE}/models?pageSize=1000`;
@@ -393,10 +534,13 @@ export async function listModels(http, apiKey) {
     }
     for (const m of data.models || []) {
       const name = String(m.name || '').replace(/^models\//, '');
-      if ((m.supportedGenerationMethods || []).includes('generateContent') && isTextModel(name)) names.push(name);
+      if (!(m.supportedGenerationMethods || []).includes('generateContent')) continue;
+      if (isImageModel(name)) images.push(name);
+      else if (isTextModel(name)) names.push(name);
     }
     pageToken = data.nextPageToken || '';
     if (!pageToken) break;
   }
-  return [...new Set(names)].sort().reverse();
+  const sorted = (list) => [...new Set(list)].sort().reverse();
+  return { text: sorted(names), image: sorted(images) };
 }

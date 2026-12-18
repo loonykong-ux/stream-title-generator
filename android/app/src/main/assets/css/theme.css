@@ -553,6 +553,87 @@ select:focus {
 }
 
 /* ------------------------------------------------------------------ */
+/* Вкладки режима «Стрим» / «Видео»                                     */
+/* ------------------------------------------------------------------ */
+
+.mode-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--gap);
+}
+.mode-tab {
+  min-height: 46px;
+  border-radius: 12px;
+  border: 1px solid var(--card-border);
+  background: var(--widget);
+  color: var(--text-dim);
+  font-size: 15.5px;
+  font-weight: 600;
+}
+.mode-tab.on {
+  background: var(--accent);
+  border-color: transparent;
+  color: #fff;
+}
+.mode-hint {
+  margin: 8px 2px 12px;
+}
+
+/* ------------------------------------------------------------------ */
+/* Превью (Nano Banana)                                                 */
+/* ------------------------------------------------------------------ */
+
+.card select {
+  margin-top: 0;
+}
+.preview-action {
+  margin-top: 12px;
+}
+.preview-action:empty {
+  display: none;
+}
+.preview-loading {
+  min-height: var(--primary-h);
+  justify-content: center;
+  background: var(--input-bg);
+  border-radius: 12px;
+}
+.preview-frame {
+  margin-top: 12px;
+  padding: 6px;
+  border-radius: 12px;
+  border: 1px solid var(--card-border);
+  background: var(--input-bg);
+}
+.preview-img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 8px;
+}
+.preview-actions {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  margin-top: 8px;
+}
+.preview-actions .btn {
+  padding: 8px 6px;
+  font-size: 13.5px;
+}
+.card.error.inner {
+  margin: 10px 0 0;
+}
+.error-title {
+  color: var(--error);
+  font-size: var(--fs-section);
+}
+.spinner.sm.accent {
+  border-color: var(--widget);
+  border-top-color: var(--accent);
+}
+
+/* ------------------------------------------------------------------ */
 /* Редактор «Мои игры»                                                  */
 /* ------------------------------------------------------------------ */
 
@@ -748,4 +829,9 @@ body.kb .generate-bar {
 }
 body.kb main {
   padding-bottom: 24px;
+}
+
+/* На вкладке «Результат» нет кнопки «Сгенерировать» — уведомление ниже. */
+body.no-gen .toast {
+  bottom: calc(var(--nav-h) + 16px);
 }
